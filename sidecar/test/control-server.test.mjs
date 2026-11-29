@@ -1,11 +1,13 @@
 /**
- * 文件用途：侧车控制口七条路由的端到端自检；只监听回环，真实握手打到本地假配对宿主。
- * 更新路由用假清单/假下载/假验签，不联网、不落盘。
+ * 文件用途：侧车控制口路由端到端自检；只监听回环，真实握手打到本地假配对宿主。
+ * device.open 走共享网关：一次性入口 / 303 设 cookie 由共享包负责，远端网页用本地假服务
+ * 经假加密流供内容，不联网、不建真实加密握手。更新路由用假清单/假下载/假验签。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
+import net from 'node:net'
 import crypto from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -13,7 +15,8 @@ import { join } from 'node:path'
 import { startSidecar } from '../src/index.js'
 import { UPDATE_ROUTES } from '../src/control-server.js'
 import { getRemoteEngine } from '../src/pairing.js'
-import { closeAllGateways } from '../src/local-gateway.js'
+import { closeAllGateways, listGateways } from '../src/local-gateway.js'
+import { resetCandidateBackoff } from '../src/router.js'
 
 const engine = getRemoteEngine()
 if (!engine) throw new Error('共享连接引擎不可用，无法跑控制口自检')
@@ -30,8 +33,9 @@ function makeInvite() {
 }
 
 /** 只监听回环的假配对宿主：按票据密钥解请求，密封回包带总控凭据。 */
-async function withPairHost(run) {
+async function withPairHost(run, options = {}) {
   const invite = makeInvite()
+  const routes = options.routes ?? [{ url: `http://127.0.0.1:1${TUNNEL_PATH}`, channel: 'tunnel' }]
   const aadUp = JSON.stringify(['dsh-computer-pair-v1', invite.instanceId, invite.ticketId, 'up'])
   const aadDown = JSON.stringify(['dsh-computer-pair-v1', invite.instanceId, invite.ticketId, 'down'])
   const keys = pairKeys(invite.ticket, invite.instanceId, invite.ticketId)
@@ -47,7 +51,7 @@ async function withPairHost(run) {
           instanceId: invite.instanceId, name: invite.name,
           deviceId: payload.deviceId, keyId: payload.keyId, nonce: payload.nonce,
           credential: 'test-credential', deviceKey: payload.deviceKey, createdAt: Date.now(),
-          routes: [{ url: `http://127.0.0.1:1${TUNNEL_PATH}`, channel: 'tunnel' }],
+          routes,
           directory: { baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key' },
         }
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -115,6 +119,80 @@ function fakeDirectory() {
   }
 }
 
+/** 假远端电脑网页服务：认证请求发 cookie，其余请求回 HTML；假流就是到它的本机明文 socket。 */
+async function withFakeRemote() {
+  const token = 'remote-web-token'
+  const calls = []
+  const remote = { token, calls, failCount: 0 }
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (req.method !== 'GET') { res.writeHead(405); res.end(); return }
+    if (url.pathname === '/' && url.searchParams.get('token') === token) {
+      res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'remote_sid=abc; Path=/' })
+      res.end('authenticated')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(`<html><body>remote-web:${url.pathname}</body></html>`)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  remote.port = server.address().port
+  remote.openRemoteStream = async (_binding, route) => {
+    calls.push(route.url)
+    if (calls.length <= remote.failCount) throw new Error(`线路 ${route.url} 拨号失败`)
+    return { stream: net.connect(remote.port, '127.0.0.1'), host: { port: remote.port, token } }
+  }
+  remote.close = async () => {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
+  return remote
+}
+
+/** 原生 HTTP 客户端：fetch 会强制 sec-fetch-mode=cors，过不了共享入口的同源校验。 */
+function rawGet(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { headers }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        text: () => Buffer.concat(chunks).toString('utf8'),
+      }))
+    })
+    req.on('error', reject)
+  })
+}
+
+/** 走一遍一次性入口：303 设 cookie，再带 cookie 取首页。fetch 没有 cookie jar，手工带走。 */
+async function visitGateway(url) {
+  const first = await rawGet(url, { 'sec-fetch-mode': 'navigate' })
+  assert.equal(first.status, 303)
+  const cookie = String(first.headers['set-cookie']?.[0] ?? '').split(';')[0]
+  assert.ok(cookie)
+  return rawGet(new URL('/', url).href, { cookie })
+}
+
+function fakeGatewayModule() {
+  const state = { opened: [], closed: [] }
+  return {
+    state,
+    openGateway(options) {
+      return {
+        async start() {
+          state.opened.push(options)
+          return { url: 'http://127.0.0.1:1/__dsh_remote_open?ticket=fake-once', expiresAt: options.expiresAt }
+        },
+        async close() { state.closed.push(options.instanceId) },
+      }
+    },
+    async closeGateway(instanceId) { state.closed.push(instanceId); return true },
+    async revokeGatewaysForSession() { return 0 },
+    async closeAllGateways() {},
+  }
+}
+
 async function post(port, route, body, headers = {}) {
   const response = await fetch(`http://127.0.0.1:${port}/${route}`, {
     method: 'POST',
@@ -159,12 +237,16 @@ async function withSidecar(fn, extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-launcher-control-'))
   const transport = fakeTransport()
   const directory = fakeDirectory()
-  const sidecar = await startSidecar({ dir, transport, directory, ...extra })
+  const remote = await withFakeRemote()
+  const sidecar = await startSidecar({
+    dir, transport, directory, openRemoteStream: remote.openRemoteStream, ...extra,
+  })
   try {
-    await fn({ sidecar, port: sidecar.port, transport, directory, dir })
+    await fn({ sidecar, port: sidecar.port, transport, directory, dir, remote })
   } finally {
     await sidecar.close()
     await closeAllGateways()
+    await remote.close()
     await rm(dir, { recursive: true, force: true })
   }
 }
@@ -185,13 +267,14 @@ test('绑定 → 配对 → 选路 → 回环窗口 → 总控订阅 → 离线 
       const opened = await post(port, 'device.open', { instanceId: invite.instanceId })
       assert.equal(opened.status, 200)
       const url = opened.body.url
-      assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/w\/[A-Za-z0-9_-]+$/)
+      assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/__dsh_remote_open\?ticket=[A-Za-z0-9_-]+$/)
       assert.ok(!('token' in opened.body))
       assert.ok(!JSON.stringify(opened.body).includes('history-key'))
+      assert.equal(listGateways().length, 1)
 
-      const window = await fetch(url)
+      const window = await visitGateway(url)
       assert.equal(window.status, 200)
-      assert.equal(await window.text(), 'from-upstream')
+      assert.match(await window.text(), /remote-web:\//)
 
       const status = await post(port, 'route.status', {})
       assert.equal(status.body.devices[0].status, 'connected')
@@ -200,12 +283,60 @@ test('绑定 → 配对 → 选路 → 回环窗口 → 总控订阅 → 离线 
       directory.emit({ online: false, routes: [] })
       const offline = await post(port, 'route.status', {})
       assert.equal(offline.body.devices[0].status, 'offline')
-      await assert.rejects(() => fetch(url))
+      await assert.rejects(() => fetch(new URL('/', url)))
 
       const removed = await post(port, 'device.remove', { instanceId: invite.instanceId })
       assert.deepEqual(removed.body, { ok: true })
       assert.deepEqual((await post(port, 'device.list', {})).body.devices, [])
+      assert.equal(listGateways().length, 0)
     })
+  })
+})
+
+test('线路失败换下一条，窗口仍拿到远端网页内容', async () => {
+  resetCandidateBackoff()
+  const routes = [
+    { url: 'http://127.0.0.1:1/dead-lan', channel: 'lan' },
+    { url: `http://127.0.0.1:1${TUNNEL_PATH}`, channel: 'tunnel' },
+  ]
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port, remote }) => {
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      remote.failCount = 1
+      const opened = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(opened.status, 200)
+      const window = await visitGateway(opened.body.url)
+      assert.equal(window.status, 200)
+      assert.match(await window.text(), /remote-web:\//)
+      assert.equal(remote.calls.length, 2)
+      assert.notEqual(remote.calls[0], remote.calls[1])
+    })
+  }, { routes })
+  resetCandidateBackoff()
+})
+
+test('device.open 交回共享网关给的一次性入口，关闭设备会关掉对应网关', async () => {
+  await withPairHost(async (invite) => {
+    const fakeGateway = fakeGatewayModule()
+    await withSidecar(async ({ port, remote }) => {
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      const opened = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(opened.status, 200)
+      assert.equal(opened.body.url, 'http://127.0.0.1:1/__dsh_remote_open?ticket=fake-once')
+      assert.equal(fakeGateway.state.opened.length, 1)
+      fakeGateway.state.closed.length = 0
+
+      const options = fakeGateway.state.opened[0]
+      assert.ok(Number.isFinite(options.expiresAt))
+      const connection = await options.connect()
+      assert.equal(connection.host.port, remote.port)
+      assert.equal(connection.host.token, remote.token)
+      assert.equal(typeof connection.stream.on, 'function')
+      connection.stream.destroy()
+
+      assert.equal((await post(port, 'device.remove', { instanceId: invite.instanceId })).status, 200)
+      assert.deepEqual(fakeGateway.state.closed, [invite.instanceId])
+    }, { gateway: fakeGateway })
   })
 })
 

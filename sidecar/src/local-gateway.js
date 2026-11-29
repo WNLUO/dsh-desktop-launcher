@@ -1,121 +1,59 @@
 /**
- * 文件用途：本机回环入口接口占位。
+ * 文件用途：本机回环入口；委托共享连接引擎的 createLocalGateway，按设备登记网关生命周期。
  *
- * 窗口地址只绑 127.0.0.1、一次性、十分钟有效；远端撤销授权后入口和窗口都断。
- * 这里不提供 shell、系统设置、任意文件写入，也不传画面或注入键鼠。
- * 2026-11-29：填入一次性窗口地址、回环监听与到期/撤销关闭。
+ * 一次性入口、303 设 cookie、认证、请求转换、WebSocket 升级、过渡页与续期全部由共享包完成；
+ * 这里只把网关和本机设备号绑起来，供关闭、撤销、进程退出时统一收掉。不提供 shell、
+ * 系统设置或任意文件写入，也不传画面、不注入键鼠。
+ * 2026-11-29：改为薄封装，移除自造 /w/<token> 转发；factory 可注入便于自检。
  */
 
-import http from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
-import { CONTROL_HOST } from './config.js'
-import { getSession } from './transport.js'
+import { engineFn } from './pairing.js'
 
-const WINDOW_TTL_MS = 10 * 60 * 1000
-const TOKEN_BYTES = 24
-const WINDOW_PATH = /^\/w\/([A-Za-z0-9_-]+)\/?$/
-const gateways = new Map()
+const gateways = new Map() // instanceId -> { gateway, instanceId, sessionId }
 
-function sameToken(a, b) {
-  const left = Buffer.from(String(a ?? ''))
-  const right = Buffer.from(String(b ?? ''))
-  return left.length === right.length && left.length > 0 && timingSafeEqual(left, right)
-}
-
-function reply(response, status, payload) {
-  const body = JSON.stringify(payload)
-  response.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(body),
-    'cache-control': 'no-store',
-  })
-  response.end(body)
-}
-
-/** @param {{sessionId: string, instanceId: string}} session
- *  @returns {Promise<{url: string, token: string, expiresAt: number}>} */
-export async function openGateway(session) {
-  const resolved = typeof session === 'string' ? getSession(session) : session
-  const sessionId = String(resolved?.sessionId ?? resolved?.id ?? '')
-  if (!sessionId) throw new Error('打开窗口入口需要会话号')
-
-  const token = randomBytes(TOKEN_BYTES).toString('base64url')
-  const expiresAt = Date.now() + WINDOW_TTL_MS
-  const record = {
-    token,
-    sessionId,
-    instanceId: String(resolved?.instanceId ?? ''),
-    expiresAt,
-    session: resolved,
-    server: null,
-    timer: null,
+/**
+ * 创建共享网关并登记；factory 可注入，自检时不必建真实加密网关。
+ * @param {{instanceId?: string, sessionId?: string, expiresAt?: number, connect: Function,
+ *          onExpire?: Function, onRenew?: Function, onError?: Function,
+ *          platform?: string, preferredPort?: number}} options
+ * @param {Function} [factory] createLocalGateway 的替代实现
+ * @returns {{start: Function, close: Function, [key: string]: unknown}}
+ */
+export function openGateway(options = {}, factory) {
+  const create = factory ?? engineFn(['createLocalGateway'])
+  if (typeof create !== 'function') throw new Error('共享连接引擎不可用：缺少 createLocalGateway')
+  const gateway = create(options)
+  const instanceId = String(options.instanceId ?? '')
+  if (instanceId) {
+    gateways.set(instanceId, { gateway, instanceId, sessionId: String(options.sessionId ?? '') })
   }
-
-  const server = http.createServer((request, response) => {
-    const path = new URL(request.url ?? '/', `http://${CONTROL_HOST}`).pathname
-    const presented = WINDOW_PATH.exec(path)?.[1]
-    if (!presented || !sameToken(presented, record.token)) {
-      reply(response, 403, { error: 'invalid_window_token' })
-      return
-    }
-    if (Date.now() >= record.expiresAt) {
-      reply(response, 410, { error: 'window_expired' })
-      void closeGateway(token)
-      return
-    }
-    if (typeof record.session?.handleRequest !== 'function') {
-      reply(response, 502, { error: 'upstream_unavailable' })
-      return
-    }
-    record.session.handleRequest(request, response)
-  })
-
-  await new Promise((resolve, reject) => {
-    const onError = (error) => {
-      server.off('listening', onListening)
-      reject(error)
-    }
-    const onListening = () => {
-      server.off('error', onError)
-      resolve()
-    }
-    server.once('error', onError)
-    server.once('listening', onListening)
-    server.listen(0, CONTROL_HOST)
-  })
-
-  record.server = server
-  record.timer = setTimeout(() => { void closeGateway(token) }, WINDOW_TTL_MS)
-  record.timer.unref?.()
-  gateways.set(token, record)
-  const { port } = server.address()
-  return { url: `http://${CONTROL_HOST}:${port}/w/${token}`, token, expiresAt, sessionId }
+  return gateway
 }
 
-export async function closeGateway(token) {
-  const record = gateways.get(String(token ?? ''))
+/** 关闭某台设备对应的网关；返回是否真的关掉了一个。 */
+export async function closeGateway(instanceId) {
+  const key = String(instanceId ?? '')
+  const record = gateways.get(key)
   if (!record) return false
-  gateways.delete(record.token)
-  if (record.timer) clearTimeout(record.timer)
-  await new Promise((resolve) => record.server.close(() => resolve()))
+  gateways.delete(key)
+  await record.gateway?.close?.()
   return true
 }
 
+/** 远端撤销授权时，把登记时带同一会话号的网关一起关掉。 */
 export async function revokeGatewaysForSession(sessionId) {
-  const tokens = [...gateways.values()]
-    .filter((record) => record.sessionId === sessionId)
-    .map((record) => record.token)
-  for (const token of tokens) await closeGateway(token)
-  return tokens.length
+  const wanted = String(sessionId ?? '')
+  const keys = [...gateways.entries()]
+    .filter(([, record]) => record.sessionId === wanted)
+    .map(([key]) => key)
+  for (const key of keys) await closeGateway(key)
+  return keys.length
 }
 
 export function listGateways() {
-  return [...gateways.values()].map(({ sessionId, instanceId, expiresAt }) => ({
-    sessionId, instanceId, expiresAt,
-  }))
+  return [...gateways.values()].map(({ instanceId, sessionId }) => ({ instanceId, sessionId }))
 }
 
 export async function closeAllGateways() {
-  const tokens = [...gateways.keys()]
-  for (const token of tokens) await closeGateway(token)
+  for (const key of [...gateways.keys()]) await closeGateway(key)
 }

@@ -5,6 +5,8 @@
  * 不碰凭据、不启动窗口。主程序拿到系统分配的端口后才去连这个口。
  * 2026-11-29：接上五条路由；凭据不出本机，错误按 code/message 返回。
  * 2026-11-29：再接 update.check / update.install；清单与下载全部可注入，验签不过不回传安装包。
+ * 2026-11-29：device.open 改用共享 openRemoteStream + createLocalGateway 开远程网页；
+ * 关闭设备时关对应网关，线路失败退避与总控订阅、在线状态语义不动。
  */
 
 import http from 'node:http'
@@ -14,7 +16,7 @@ import { timingSafeEqual } from 'node:crypto'
 import * as updater from './updater.js'
 import { CONTROL_HOST, assertLoopbackHost, controlBindAddress } from './config.js'
 import { BindingStore } from './binding-store.js'
-import { parseInvitation, pair } from './pairing.js'
+import { parseInvitation, pair, getRemoteEngine } from './pairing.js'
 import { mergeCandidates, selectCandidates, noteCandidateFailure, noteCandidateSuccess } from './router.js'
 import * as transport from './transport.js'
 import * as gateway from './local-gateway.js'
@@ -101,6 +103,8 @@ export function createControlServer(dependencies = {}) {
   const links = dependencies.transport ?? transport
   const windows = dependencies.gateway ?? gateway
   const control = dependencies.directory ?? directory
+  const openStream = dependencies.openRemoteStream ?? transport.openRemoteStream
+  const leaseMs = dependencies.leaseMs ?? getRemoteEngine()?.LEASE_MS ?? 60 * 60 * 1000
   const localToken = dependencies.token ?? process.env.DSH_CONTROL_TOKEN ?? ''
   const updates = dependencies.updates ?? {}
   const manifestUrl = updates.manifestUrl ?? process.env.DSH_LAUNCHER_MANIFEST_URL ?? DEFAULT_MANIFEST_URL
@@ -185,8 +189,7 @@ export function createControlServer(dependencies = {}) {
   }
 
   const closeDevice = async (instanceId) => {
-    const sessionId = sessions.get(instanceId)
-    if (sessionId) await windows.revokeGatewaysForSession(sessionId)
+    await windows.closeGateway(instanceId)
     await links.revokeSessionsForInstance(instanceId)
     const subscription = subscriptions.get(instanceId)
     if (subscription) await control.closeSubscription(subscription)
@@ -238,25 +241,48 @@ export function createControlServer(dependencies = {}) {
 
       await closeDevice(instanceId)
       const candidates = selectCandidates(mergeCandidates(binding, routes.get(instanceId) ?? []))
-      for (const candidate of candidates.slice(0, 4)) {
-        let sessionId
-        try {
-          ;({ sessionId } = await links.connect(candidate, { instanceId, ticket: binding.ticket }))
-          if (!links.getSession(sessionId)) throw new Error('会话未建立')
-          const entry = await windows.openGateway(links.getSession(sessionId))
-          sessions.set(instanceId, sessionId)
-          windowUrls.set(instanceId, entry.url)
-          noteCandidateSuccess(candidate.url)
-          // 总控里没有这台设备不影响打开窗口，订阅失败只退回现有机制。
-          await ensureSubscription(instanceId, binding, 'startup').catch(() => {})
-          return { url: entry.url }
-        } catch (error) {
-          noteCandidateFailure(candidate.url)
-          if (sessionId) await links.disconnect(sessionId).catch(() => {})
-        }
+      let expiresAt = Date.now() + leaseMs
+      let activeRoute = null
+      const sessionId = `gw-${instanceId}`
+      // 线路要等窗口真正访问入口时才建流：connect 里逐条拨，成功那条记下来交给共享网关。
+      const entry = windows.openGateway({
+        instanceId,
+        sessionId,
+        expiresAt,
+        connect: async () => {
+          for (const route of candidates.slice(0, 4)) {
+            try {
+              const connection = await openStream(binding, route, { expiresAt })
+              activeRoute = route
+              noteCandidateSuccess(activeRoute.url)
+              return { stream: connection.stream, host: connection.host }
+            } catch {
+              noteCandidateFailure(route.url)
+            }
+          }
+          throw new Error('现有线路都连不上')
+        },
+        // 网关按窗口使用情况自动续期时同步期限，后续重连沿用新期限。
+        onRenew: (deadline) => { expiresAt = deadline },
+        onExpire: () => {
+          sessions.delete(instanceId)
+          windowUrls.delete(instanceId)
+        },
+        onError: () => {
+          if (activeRoute) noteCandidateFailure(activeRoute.url)
+        },
+      })
+      try {
+        const result = await entry.start()
+        sessions.set(instanceId, sessionId)
+        windowUrls.set(instanceId, result.url)
+        // 总控里没有这台设备不影响打开窗口，订阅失败只退回现有机制。
+        await ensureSubscription(instanceId, binding, 'startup').catch(() => {})
+        return { url: result.url }
+      } catch (error) {
+        await windows.closeGateway(instanceId)
+        fail('route_unavailable', error?.message || '窗口入口启动失败')
       }
-      await ensureSubscription(instanceId, binding, 'routes-failed').catch(() => {})
-      fail('route_unavailable', '现有线路都连不上')
     },
 
     'device.remove': async (body) => {
