@@ -90,6 +90,11 @@ jobs:
         working-directory: .engine
         run: npm install --ignore-scripts --no-audit --no-fund
 
+      # 侧车要在没有系统 node 的机器上也能起来：按平台把官方 Node 运行时解压到
+      # src-tauri/node-runtime，主程序从 resource_dir 下的 bin/node 或 node.exe 找它。
+      - name: 把官方 Node 运行时放进随包资源
+        run: node scripts/bundle-node.mjs ${{ matrix.platform }}
+
       # tauri.conf.json 不在本轮改动范围内，构建时用临时合并配置把侧车脚本打进资源目录；
       # 主程序按 sidecar/src/index.js 在 resource_dir 下找入口。共享包放在侧车的
       # node_modules 下，侧车按包名就能加载，不用依赖机器上的全局路径。
@@ -101,7 +106,7 @@ jobs:
           cp -R ../sidecar/src sidecar/src
           cp -R ../.engine/. sidecar/node_modules/dsh-remote-engine/
           rm -rf sidecar/node_modules/dsh-remote-engine/.git
-          printf '%s\n' '{"bundle":{"resources":["sidecar"]}}' > bundle-resources.json
+          printf '%s\n' '{"bundle":{"resources":["sidecar","node-runtime"]}}' > bundle-resources.json
 
       # Tauri CLI 只在流水线里临时用一次，不写进 package.json，也不装本地原生依赖。
       - name: 构建安装包

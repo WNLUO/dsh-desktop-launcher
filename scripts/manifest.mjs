@@ -25,7 +25,13 @@ function generate(from, out, version) {
   for (const rel of walk(from)) {
     const platform = rel.split('/')[0]
     const file = path.join(from, rel)
-    assets[rel] = { sha256: sha256(file), size: statSync(file).size, notarized: platform.includes('darwin') ? false : undefined }
+    // GitHub release 把资产名压平：清单键保留平台前缀与原始空格，下载名按 release 上的实际文件名写。
+    assets[rel] = {
+      sha256: sha256(file),
+      size: statSync(file).size,
+      downloadName: path.basename(rel).replace(/ /g, '.'),
+      notarized: platform.includes('darwin') ? false : undefined,
+    }
     if (assets[rel].notarized === undefined) delete assets[rel].notarized
   }
   const manifest = { version, generatedAt: new Date().toISOString(), assets }

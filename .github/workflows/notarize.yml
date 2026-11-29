@@ -106,7 +106,7 @@ jobs:
         working-directory: .engine
         run: npm install --ignore-scripts --no-audit --no-fund
 
-      # 公证重编必须和 build.yml 一样把侧车和共享引擎打进资源目录，否则公证版
+      # 公证重编必须和 build.yml 一样把侧车、共享引擎和 Node 运行时打进资源目录，否则公证版
       # DMG 里没有 sidecar/src/index.js，主程序起不来侧车，界面就报「找不到随包侧车入口」。
       - name: 把侧车放进随包资源
         working-directory: src-tauri
@@ -116,7 +116,7 @@ jobs:
           cp -R ../sidecar/src sidecar/src
           cp -R ../.engine/. sidecar/node_modules/dsh-remote-engine/
           rm -rf sidecar/node_modules/dsh-remote-engine/.git
-          printf '%s\n' '{"bundle":{"resources":["sidecar"]}}' > bundle-resources.json
+          printf '%s\n' '{"bundle":{"resources":["sidecar","node-runtime"]}}' > bundle-resources.json
 
       - name: 签名构建 macOS 两个架构
         if: steps.creds.outputs.ready == 'true'
@@ -125,7 +125,14 @@ jobs:
         working-directory: src-tauri
         run: |
           set -euo pipefail
+          # 两个架构共用 node-runtime 目录：每次构建前重新生成对应架构的 node 并显式签名，
+          # 否则公证会被嵌套可执行文件未签名拒掉，或把错架构的运行时打进 DMG。
+          # entitlements.plist 就在当前工作目录 src-tauri 下，与 hardened runtime 配套。
+          node ../scripts/bundle-node.mjs darwin-arm64
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" --entitlements entitlements.plist node-runtime/bin/node
           npx --yes @tauri-apps/cli@2 build --bundles dmg --target aarch64-apple-darwin --config bundle-resources.json
+          node ../scripts/bundle-node.mjs darwin-x64
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" --entitlements entitlements.plist node-runtime/bin/node
           npx --yes @tauri-apps/cli@2 build --bundles dmg --target x86_64-apple-darwin --config bundle-resources.json
 
       - name: 提交公证并 stapler
