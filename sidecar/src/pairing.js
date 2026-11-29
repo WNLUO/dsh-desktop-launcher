@@ -1,49 +1,53 @@
 /**
- * 文件用途：邀请解析与配对接口占位。
+ * 文件用途：邀请解析与配对接口。
  *
- * 远端生成一次性邀请（十分钟、只能用一次），粘进启动器添加。邀请里只有实例号、
- * 名字、票据和当时的线路快照，没有长期凭据。配对走加密通道；成功后远端在加密
- * 回包里额外带总控地址、总控令牌、实例历史密钥，交给 binding store 存本机凭据区。
- * 邀请格式与配对契约都不改；协议实现待抽成共享包，本轮不写。
- * 2026-11-29：填入可用实现；共享包缺失时走内置 AES-256-GCM + HKDF 回退。
+ * 远端生成一次性邀请（dshcomputer://v1?data=base64url），粘进启动器添加。邀请里只有
+ * 实例号、名字、票据号、票据和线路快照；配对走共享连接引擎的真实协议，回包里的
+ * 总控地址、令牌、实例历史密钥由引擎原样带出，交给 binding store 存本机凭据区。
+ * 2026-11-29：邀请解析与配对全部委托 dsh-remote-engine，移除自造 dshpair 协议与本地回退；
+ * 共享包取不到就明确报错，不再自己实现一套握手。
  */
 
 import { createRequire } from 'node:module'
-import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from 'node:crypto'
 
 const nodeRequire = createRequire(import.meta.url)
-
-const NONCE_BYTES = 12
-const TAG_BYTES = 16
-const KEY_BYTES = 32
-const AEAD = 'aes-256-gcm'
-
-/** 邀请串在本地的有效窗口：十分钟。 */
-export const INVITE_TTL_MS = 10 * 60 * 1000
-
-/** 邀请里绝不允许出现的长期凭据字段。 */
-const FORBIDDEN_INVITE_FIELDS = ['directory', 'directoryUrl', 'directoryToken', 'historyKey', 'token']
+const DEV_ENGINE_PATH = '/Volumes/移动硬盘/code/项目/DSH-mobile/dsh-mobile-plugin/packages/remote-engine/index.cjs'
 
 let engineLoaded = false
 let engineCache = null
 
 /**
- * 动态取共享连接引擎。包没装、加载失败都只返回 null，不让侧车起不来。
- * 共享包到位后同一份协议只在一处维护；回退实现就留在本文件里。
+ * 先取已安装的 dsh-remote-engine，没装则用开发期的共享包路径。
+ * 这里只返回对象或 null，进程入口据此报状态；真正调用处用 requireEngine 报错。
  */
 export function getRemoteEngine() {
   if (engineLoaded) return engineCache
   engineLoaded = true
   try {
-    const loaded = nodeRequire('dsh-remote-engine')
-    engineCache = (loaded && typeof loaded === 'object' ? loaded.default ?? loaded : null)
+    engineCache = nodeRequire('dsh-remote-engine')
   } catch {
-    engineCache = null
+    try {
+      engineCache = nodeRequire(DEV_ENGINE_PATH)
+    } catch {
+      engineCache = null
+    }
   }
   return engineCache
 }
 
-/** 按候选名取共享包里的函数，只认函数，避免拿到常量后误调用。 */
+function requireEngine() {
+  const engine = getRemoteEngine()
+  if (!engine) throw new Error('共享连接引擎不可用')
+  return engine
+}
+
+function requireEngineFn(name) {
+  const fn = requireEngine()[name]
+  if (typeof fn !== 'function') throw new Error(`共享连接引擎不可用：缺少 ${name}`)
+  return fn
+}
+
+/** 提供给选路、总控订阅等模块取共享包里的同名单函数，没有就由调用方定夺。 */
 export function engineFn(names, fallback = null) {
   const engine = getRemoteEngine()
   if (engine) {
@@ -54,193 +58,60 @@ export function engineFn(names, fallback = null) {
   return fallback
 }
 
-/** 共享包函数签名不一致时退回本地，不让整条链断掉。 */
-export function callEngine(names, fallback, ...args) {
-  const fn = engineFn(names, null)
-  if (!fn) return fallback(...args)
-  try {
-    return fn(...args)
-  } catch {
-    return fallback(...args)
-  }
-}
-
-/** 异步版本，用于配对、订阅这类要过网络的共享包入口。 */
-export async function callEngineAsync(names, fallback, ...args) {
-  const fn = engineFn(names, null)
-  if (!fn) return fallback(...args)
-  try {
-    return await fn(...args)
-  } catch {
-    return fallback(...args)
-  }
-}
-
-/* ── 字节级协议：与插件 lib/shared/e2ee.js 逐字节同口径 ─────────────── */
-
-export function hkdf32(ikm, salt, info) {
-  return Buffer.from(hkdfSync('sha256', ikm, salt, Buffer.from(info, 'utf8'), KEY_BYTES))
-}
-
-function ticketBytes(ticket) {
-  if (Buffer.isBuffer(ticket)) return ticket
-  const value = String(ticket ?? '')
-  if (!/^[A-Za-z0-9_-]*={0,2}$/.test(value)) throw new Error('票据格式不正确')
-  return Buffer.from(value, 'base64url')
-}
-
-/** pairKey = HKDF-SHA256(票据, 实例号, 'dsh-pair-v2', 32) */
-export function derivePairKey(ticket, instanceId) {
-  return hkdf32(ticketBytes(ticket), Buffer.from(String(instanceId), 'utf8'), 'dsh-pair-v2')
-}
-
-export function pairAad(instanceId) {
-  return `pair|v2|${instanceId}`
-}
-
+/** 总控订阅的控制载荷 AAD；共享包没有这个常量，格式由目录订阅模块约定。 */
 export function controlAad(instanceId) {
   return `control|v1|${instanceId}`
 }
 
-/** 封：nonce(12) || 密文 || tag(16)。 */
-function localSeal(key, plain, aad) {
-  const nonce = randomBytes(NONCE_BYTES)
-  const cipher = createCipheriv(AEAD, key, nonce, { authTagLength: TAG_BYTES })
-  if (aad) cipher.setAAD(Buffer.from(aad, 'utf8'))
-  return Buffer.concat([nonce, cipher.update(Buffer.from(plain)), cipher.final(), cipher.getAuthTag()])
+/** 旧调用点还在按名字取这两个 v2 原语，仍从共享包取，不另留一套实现。 */
+export function derivePairKey(ticket, instanceId) {
+  const engine = requireEngine()
+  if (typeof engine.e2ee?.derivePairKey !== 'function') throw new Error('共享连接引擎不可用：缺少 e2ee.derivePairKey')
+  return engine.e2ee.derivePairKey(Buffer.isBuffer(ticket) ? ticket : Buffer.from(String(ticket ?? ''), 'base64url'), String(instanceId))
 }
 
-/** 解：认证不过直接抛错，绝不返回半截明文。 */
-function localOpen(key, sealed, aad) {
-  const buf = Buffer.from(sealed)
-  if (buf.length < NONCE_BYTES + TAG_BYTES) throw new Error('密文太短')
-  const decipher = createDecipheriv(AEAD, key, buf.subarray(0, NONCE_BYTES), { authTagLength: TAG_BYTES })
-  if (aad) decipher.setAAD(Buffer.from(aad, 'utf8'))
-  decipher.setAuthTag(buf.subarray(buf.length - TAG_BYTES))
-  return Buffer.concat([decipher.update(buf.subarray(NONCE_BYTES, buf.length - TAG_BYTES)), decipher.final()])
+export function pairAad(instanceId) {
+  const engine = requireEngine()
+  if (typeof engine.e2ee?.pairAad !== 'function') throw new Error('共享连接引擎不可用：缺少 e2ee.pairAad')
+  return engine.e2ee.pairAad(String(instanceId))
 }
 
+/** 总控订阅的控制载荷加解密复用共享包的字节原语，侧车不再自留一套。 */
 export function seal(key, plain, aad) {
-  return callEngine(['seal', 'sealWithKey'], localSeal, key, plain, aad)
+  const engine = requireEngine()
+  if (typeof engine.e2ee?.seal !== 'function') throw new Error('共享连接引擎不可用：缺少 e2ee.seal')
+  return engine.e2ee.seal(key, plain, aad)
 }
 
 export function open(key, sealed, aad) {
-  return callEngine(['open', 'openSealed'], localOpen, key, sealed, aad)
+  const engine = requireEngine()
+  if (typeof engine.e2ee?.open !== 'function') throw new Error('共享连接引擎不可用：缺少 e2ee.open')
+  return engine.e2ee.open(key, sealed, aad)
 }
 
-/* ── 邀请与配对 ─────────────────────────────────────────────────────── */
-
-/** 一次性票据按配对码记在进程内；重开侧车会重新领票，不影响正常重配。 */
-const usedCodes = new Set()
-
-export function consumeInvitation(invitation) {
-  const code = String(invitation?.code ?? '')
-  if (!code) throw new Error('邀请缺少配对码')
-  if (usedCodes.has(code)) throw new Error('邀请已被使用')
-  if (Date.now() >= Number(invitation.expiresAt)) throw new Error('邀请已过期')
-  usedCodes.add(code)
-}
-
-function decodeInvitation(text) {
-  const trimmed = String(text ?? '').trim()
-  if (!trimmed) throw new Error('邀请串为空')
-  if (trimmed.startsWith('dshpair://')) {
-    const data = new URL(trimmed).searchParams.get('data')
-    if (!data) throw new Error('邀请串缺少载荷')
-    return JSON.parse(data)
-  }
-  return JSON.parse(trimmed)
-}
-
-/** @param {string} text 用户粘贴的邀请串 */
-export function parseInvitation(text) {
-  const payload = decodeInvitation(text)
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('邀请串格式不正确')
-  if (payload.type && payload.type !== 'dsh-pair') throw new Error('邀请类型不支持')
-  for (const field of FORBIDDEN_INVITE_FIELDS) {
-    if (payload[field] !== undefined && payload[field] !== null && payload[field] !== '') {
-      throw new Error('邀请串不得包含长期凭据')
-    }
-  }
-  const instanceId = String(payload.instanceId ?? '').trim()
-  const code = String(payload.code ?? '').trim()
-  const ticket = String(payload.ticket ?? '').trim()
-  if (!instanceId || !code || !ticket) throw new Error('邀请串缺少实例号、配对码或票据')
-
-  const now = Date.now()
-  const issuedAt = Number.isFinite(payload.issuedAt) ? payload.issuedAt
-    : Number.isFinite(payload.createdAt) ? payload.createdAt : now
-  const expiresAt = Number.isFinite(payload.expiresAt) ? payload.expiresAt : issuedAt + INVITE_TTL_MS
-  if (!Number.isFinite(expiresAt) || expiresAt <= now) throw new Error('邀请已过期')
-
-  return {
-    type: 'dsh-pair',
-    instanceId,
-    name: String(payload.name ?? '').trim(),
-    code,
-    ticket,
-    routes: Array.isArray(payload.routes) ? payload.routes : [],
-    lanUrls: Array.isArray(payload.lanUrls) ? payload.lanUrls : [],
-    ipv6Candidates: Array.isArray(payload.ipv6Candidates) ? payload.ipv6Candidates : [],
-    relayUrl: typeof payload.relayUrl === 'string' ? payload.relayUrl : '',
-    issuedAt,
-    expiresAt,
-  }
-}
-
-function parsePairReply(reply, pairKey, aad, invitation) {
-  if (!reply || reply.ok === false) throw new Error('配对被拒绝')
-  const sealed = reply.sealed ?? reply.data?.sealed
-  if (typeof sealed !== 'string' || !sealed) throw new Error('配对回包缺少密文')
-  const plain = Buffer.from(open(pairKey, Buffer.from(sealed, 'base64'), aad)).toString('utf8')
-  const payload = JSON.parse(plain)
-  const directory = payload.directory
-  if (!directory || typeof directory.baseUrl !== 'string' || !directory.baseUrl
-    || typeof directory.token !== 'string' || !directory.token
-    || typeof directory.historyKey !== 'string' || !directory.historyKey) {
-    throw new Error('配对回包缺少总控凭据')
-  }
-  return {
-    instanceId: invitation.instanceId,
-    name: String(payload.name ?? invitation.name ?? invitation.instanceId),
-    ticket: invitation.ticket,
-    routes: Array.isArray(payload.routes) ? payload.routes : invitation.routes,
-    directory: {
-      baseUrl: directory.baseUrl,
-      token: directory.token,
-      historyKey: directory.historyKey,
-    },
-  }
+/** @param {string|object} textOrObject dshcomputer 邀请串或已解析对象 */
+export function parseInvitation(textOrObject) {
+  return requireEngineFn('parseInvitation')(textOrObject)
 }
 
 /**
- * @param {object} invitation parseInvitation 的结果
- * @param {object} transport 已建立的加密通道，需提供 send(message)
- * @returns {Promise<{instanceId: string, name: string, ticket: string, routes: unknown[],
- *                    directory?: {baseUrl: string, token: string, historyKey: string}}>}
+ * 走共享包向邀请里的线路配对。第二参数沿用旧调用位置，只取 name/timeoutMs/routes/deviceId；
+ * 旧通道对象不再参与握手，避免侧车另起一套协议。
+ * @returns {Promise<object>} 共享包 binding 加一张邀请票据，供 binding-store.upsertFromPairing 落盘
  */
-export async function pair(invitation, transport) {
-  if (!invitation || !transport || typeof transport.send !== 'function') {
-    throw new Error('配对需要已建立的加密通道')
+export async function pair(invitation, options = {}) {
+  const pairComputer = requireEngineFn('pairComputer')
+  const opts = options && typeof options === 'object' ? options : {}
+  const binding = await pairComputer(invitation, {
+    ...(opts.name ? { name: opts.name } : { name: invitation?.name }),
+    ...(Number.isFinite(opts.timeoutMs) ? { timeoutMs: opts.timeoutMs } : {}),
+    ...(Array.isArray(opts.routes) && opts.routes.length ? { routes: opts.routes } : {}),
+    ...(opts.deviceId ? { deviceId: opts.deviceId } : {}),
+  })
+  return {
+    ...binding,
+    name: binding.name || invitation?.name || binding.instanceId,
+    ticket: invitation?.ticket,
+    routes: Array.isArray(binding.routes) && binding.routes.length ? binding.routes : invitation?.routes ?? [],
   }
-  consumeInvitation(invitation)
-
-  const derive = engineFn(['derivePairKey'], derivePairKey)
-  const aadFn = engineFn(['pairAad'], pairAad)
-  let pairKey
-  let aad
-  try {
-    pairKey = derive(ticketBytes(invitation.ticket), invitation.instanceId)
-    aad = aadFn(invitation.instanceId)
-  } catch {
-    pairKey = derivePairKey(invitation.ticket, invitation.instanceId)
-    aad = pairAad(invitation.instanceId)
-  }
-
-  const request = Buffer.from(JSON.stringify({ instanceId: invitation.instanceId, code: invitation.code }), 'utf8')
-  const sealed = Buffer.from(seal(pairKey, request, aad)).toString('base64')
-  const reply = await callEngineAsync(['pair', 'pairWithTransport'],
-    (channel, message) => channel.send(message), transport,
-    { method: 'POST', path: '/api/pair', sealed })
-  return parsePairReply(reply, pairKey, aad, invitation)
 }

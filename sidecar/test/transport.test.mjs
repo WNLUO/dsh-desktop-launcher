@@ -1,12 +1,16 @@
 /**
- * 文件用途：会话连接与撤销自检；用注入通道，不连外网。
+ * 文件用途：本机会话通道与共享包远端连接能力的自检；假服务只监听 127.0.0.1。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
-import { connect, getSession, listSessions, disconnect, revokeSessionsForInstance } from '../src/transport.js'
+import { getRemoteEngine } from '../src/pairing.js'
+import {
+  connect, getSession, listSessions, disconnect, revokeSessionsForInstance,
+  openRemoteStream, probeRemote, callRemoteControl,
+} from '../src/transport.js'
 
 test('注入通道能建会话、收发消息并断开', async () => {
   let closed = false
@@ -81,5 +85,51 @@ test('http 线路用内置通道收发，回环窗口请求能转发到远端', 
   } finally {
     upstream.close()
     await once(upstream, 'close')
+  }
+})
+
+test('远端连接能力委托共享包，参数与返回值原样透传', async () => {
+  const engine = getRemoteEngine()
+  const original = {
+    openRemoteStream: engine.openRemoteStream,
+    probeRemote: engine.probeRemote,
+    callRemoteControl: engine.callRemoteControl,
+  }
+  const calls = []
+  try {
+    engine.openRemoteStream = (...args) => { calls.push(['open', ...args]); return 'stream' }
+    engine.probeRemote = async (...args) => { calls.push(['probe', ...args]); return 12 }
+    engine.callRemoteControl = async (...args) => { calls.push(['control', ...args]); return { ok: true } }
+    const binding = { instanceId: 'inst-1' }
+    const route = { url: 'http://127.0.0.1:1', channel: 'lan' }
+    const options = { timeoutMs: 123 }
+    assert.equal(openRemoteStream(binding, route, options), 'stream')
+    assert.equal(await probeRemote(binding, route, options), 12)
+    assert.deepEqual(await callRemoteControl(binding, route, { ping: 1 }, options), { ok: true })
+    assert.deepEqual(calls, [
+      ['open', binding, route, options],
+      ['probe', binding, route, options],
+      ['control', binding, route, { ping: 1 }, options],
+    ])
+  } finally {
+    Object.assign(engine, original)
+  }
+})
+
+test('坏 binding 交给共享包握手校验，侧车不再自造判定', async () => {
+  await assert.rejects(
+    () => openRemoteStream({}, { url: 'http://127.0.0.1:1', channel: 'lan' }),
+    { code: 'REMOTE_AUTH' },
+  )
+})
+
+test('共享包缺少远端入口时明确报错', async () => {
+  const engine = getRemoteEngine()
+  const original = engine.openRemoteStream
+  try {
+    engine.openRemoteStream = undefined
+    assert.throws(() => openRemoteStream({}, {}), /共享连接引擎不可用/)
+  } finally {
+    engine.openRemoteStream = original
   }
 })

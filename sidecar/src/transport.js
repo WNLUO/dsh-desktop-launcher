@@ -2,12 +2,14 @@
  * 文件用途：对远端建立连接与隧道会合的接口占位。
  *
  * 隧道和点对点两条通道复用随包携带的 tailcat 助手，地址由助手现场会合，不写进
- * 绑定串。加密与协议细节交给后续共享包，本轮不建立任何连接、不解密任何载荷。
- * 2026-11-29：填入可注入通道与 WebSocket 会话；会合地址仍由调用方/助手给。
+ * 绑定串。远端隧道握手、探测与远程控制委托共享连接引擎；本机直连的 socket/http
+ * 通道仍由本文件维护，控制口只管会话生命周期。
+ * 2026-11-29：填入可注入通道与 WebSocket 会话；远端连接能力改为委托共享包。
  */
 
 import { randomBytes } from 'node:crypto'
 import { normalizeChannel } from './router.js'
+import { getRemoteEngine } from './pairing.js'
 
 const RESPONSE_TIMEOUT_MS = 15_000
 const sessions = new Map()
@@ -201,4 +203,27 @@ export async function revokeSessionsForInstance(instanceId) {
 export async function closeAllSessions() {
   const ids = [...sessions.keys()]
   for (const id of ids) await disconnect(id)
+}
+
+/* ── 远端连接能力：协议归共享包，这里只做取用与报错 ─────────────────── */
+
+function remoteApi(name) {
+  const engine = getRemoteEngine()
+  if (!engine || typeof engine[name] !== 'function') throw new Error(`共享连接引擎不可用：缺少 ${name}`)
+  return engine[name]
+}
+
+/** @returns {Promise<{stream?: object, host: object}>} 加密流与远端网页元信息 */
+export function openRemoteStream(binding, route, options = {}) {
+  return remoteApi('openRemoteStream')(binding, route, options)
+}
+
+/** @returns {Promise<number>} 探测耗时，单位毫秒 */
+export function probeRemote(binding, route, options = {}) {
+  return remoteApi('probeRemote')(binding, route, options)
+}
+
+/** @returns {Promise<unknown>} 远端控制口返回值 */
+export function callRemoteControl(binding, route, control, options = {}) {
+  return remoteApi('callRemoteControl')(binding, route, control, options)
 }

@@ -1,110 +1,151 @@
 /**
- * 文件用途：邀请解析与配对回包的自检；不建 socket、不写盘。
+ * 文件用途：dshcomputer 邀请解析与共享包配对握手的自检；假配对宿主只监听 127.0.0.1。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import { randomBytes } from 'node:crypto'
-import {
-  INVITE_TTL_MS, parseInvitation, pair, derivePairKey, pairAad, seal, open,
-} from '../src/pairing.js'
+import { getRemoteEngine, parseInvitation, pair } from '../src/pairing.js'
 
-const ticket = Buffer.alloc(32, 7).toString('base64url')
+const PAIR_PATH = '/api/mobile/v1/remote-computers/pair'
+const TUNNEL_PATH = '/api/mobile/v1/remote-computers/tunnel'
 
-function invite(code, extra = {}) {
+function invitation(extra = {}) {
   return {
-    type: 'dsh-pair',
+    type: 'dsh-computer',
     version: 1,
+    instanceId: 'inst-1',
     name: '书房电脑',
-    instanceId: `inst-${code}`,
-    code,
-    ticket,
-    routes: [{ url: 'http://192.168.1.7:18787', transport: 'http' }],
+    ticketId: randomBytes(16).toString('base64url'),
+    ticket: randomBytes(32).toString('base64url'),
+    expiresAt: Date.now() + 10 * 60 * 1000,
+    routes: [{ url: 'http://127.0.0.1:1', channel: 'lan' }],
     ...extra,
   }
 }
 
-function envelope(payload) {
-  return Buffer.from(payload).toString('base64')
+function invitationUrl(invite) {
+  return `dshcomputer://v1?data=${Buffer.from(JSON.stringify(invite)).toString('base64url')}`
 }
 
-test('dshpair 邀请串解出一次性字段，有效期十分钟且不长期留凭据', () => {
-  const text = `dshpair://v1?data=${encodeURIComponent(JSON.stringify(invite('parse-1')))}`
-  const parsed = parseInvitation(text)
-  assert.equal(parsed.instanceId, 'inst-parse-1')
-  assert.equal(parsed.name, '书房电脑')
-  assert.equal(parsed.ticket, ticket)
-  assert.equal(parsed.routes.length, 1)
-  assert.ok(parsed.expiresAt - parsed.issuedAt === INVITE_TTL_MS)
-  assert.ok(parsed.expiresAt > Date.now())
-})
-
-test('过期邀请和带长期凭据的邀请一律拒绝', () => {
-  assert.throws(() => parseInvitation(JSON.stringify(invite('expired', { expiresAt: Date.now() - 1 }))), /已过期/)
-  assert.throws(
-    () => parseInvitation(JSON.stringify(invite('leak', { directory: { baseUrl: 'x', token: 'y', historyKey: 'z' } }))),
-    /不得包含长期凭据/,
-  )
-  assert.throws(() => parseInvitation('{}'), /缺少/)
-})
-
-test('AES-256-GCM + HKDF 信封能解，篡改后被拒', () => {
-  const key = derivePairKey(ticket, 'inst-crypto')
-  const aad = pairAad('inst-crypto')
-  const sealed = seal(key, Buffer.from('总控凭据'), aad)
-  assert.equal(Buffer.from(open(key, sealed, aad)).toString('utf8'), '总控凭据')
-  const broken = Buffer.from(sealed)
-  broken[broken.length - 1] ^= 1
-  assert.throws(() => open(key, broken, aad))
-})
-
-test('配对只在加密回包里取 directory 凭据，请求不带长期凭据', async () => {
-  const parsed = parseInvitation(JSON.stringify(invite('pair-1')))
-  const key = derivePairKey(parsed.ticket, parsed.instanceId)
-  const aad = pairAad(parsed.instanceId)
-  let request
-  const transport = {
-    send: async (message) => {
-      request = message
-      const reply = {
-        instanceId: parsed.instanceId,
-        routes: [{ url: 'http://10.0.0.2:18787', channel: 'lan' }],
-        directory: { baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key' },
+/**
+ * 假配对宿主按共享包的票据密钥解请求、密封回包，形状照插件 remote-transport 握手。
+ */
+async function withPairHost(directory, run) {
+  const invite = invitation()
+  const engine = getRemoteEngine()
+  const keys = engine.pairKeys(invite.ticket, invite.instanceId, invite.ticketId)
+  const aadUp = JSON.stringify(['dsh-computer-pair-v1', invite.instanceId, invite.ticketId, 'up'])
+  const aadDown = JSON.stringify(['dsh-computer-pair-v1', invite.instanceId, invite.ticketId, 'down'])
+  const seen = {}
+  const server = http.createServer((request, response) => {
+    const chunks = []
+    request.on('data', (chunk) => chunks.push(chunk))
+    request.on('end', () => {
+      try {
+        assert.equal(request.url, PAIR_PATH)
+        assert.equal(request.headers['x-dsh-instance'], invite.instanceId)
+        seen.request = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        assert.equal(seen.request.v, 1)
+        seen.payload = engine.openJson(keys.up, seen.request.sealed, aadUp)
+        const binding = {
+          instanceId: invite.instanceId,
+          name: invite.name,
+          deviceId: seen.payload.deviceId,
+          keyId: seen.payload.keyId,
+          nonce: seen.payload.nonce,
+          credential: 'test-credential',
+          createdAt: 123,
+          routes: [{ url: `ws://127.0.0.1:1${TUNNEL_PATH}`, channel: 'tunnel' }],
+          ...(directory === undefined ? {} : { directory }),
+        }
+        const body = JSON.stringify({ v: 1, ok: true, sealed: engine.sealJson(keys.down, binding, aadDown) })
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(body)
+      } catch {
+        response.writeHead(400, { 'content-type': 'text/plain' })
+        response.end('bad pair request')
       }
-      return { ok: true, sealed: envelope(Buffer.from(seal(key, Buffer.from(JSON.stringify(reply)), aad))) }
-    },
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    invite.routes = [{ url: `http://127.0.0.1:${server.address().port}`, channel: 'lan' }]
+    return await run(invite, seen)
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
   }
-  const bound = await pair(parsed, transport)
-  assert.equal(bound.instanceId, parsed.instanceId)
-  assert.deepEqual(bound.directory, { baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key' })
-  assert.equal(bound.routes.length, 1)
+}
 
-  const plain = JSON.parse(Buffer.from(open(key, Buffer.from(request.sealed, 'base64'), aad)).toString('utf8'))
-  assert.deepEqual(plain, { instanceId: parsed.instanceId, code: 'pair-1' })
-  assert.ok(!JSON.stringify(request).includes('dir-token'))
+test('dshcomputer 邀请串解出实例、票据与线路，旧 dshpair 串被拒', () => {
+  const invite = invitation()
+  const parsed = parseInvitation(invitationUrl(invite))
+  assert.equal(parsed.type, 'dsh-computer')
+  assert.equal(parsed.instanceId, 'inst-1')
+  assert.equal(parsed.name, '书房电脑')
+  assert.equal(parsed.ticketId, invite.ticketId)
+  assert.equal(parsed.ticket, invite.ticket)
+  assert.equal(parsed.expiresAt, invite.expiresAt)
+  assert.deepEqual(parsed.routes, invite.routes)
+  assert.throws(
+    () => parseInvitation(`dshpair://v1?data=${encodeURIComponent(JSON.stringify(invite))}`),
+    { code: 'REMOTE_INVITATION' },
+  )
 })
 
-test('一张邀请只能用一次；回包缺 directory 就失败', async () => {
-  const parsed = parseInvitation(JSON.stringify(invite('pair-once')))
-  const key = derivePairKey(parsed.ticket, parsed.instanceId)
-  const aad = pairAad(parsed.instanceId)
-  const reply = { directory: { baseUrl: 'https://d', token: 't', historyKey: 'k' } }
-  const transport = {
-    send: async () => ({ ok: true, sealed: envelope(Buffer.from(seal(key, Buffer.from(JSON.stringify(reply)), aad))) }),
-  }
-  await pair(parsed, transport)
-  await assert.rejects(() => pair(parsed, transport), /已被使用/)
-
-  const broken = parseInvitation(JSON.stringify(invite('pair-nodir')))
-  const key2 = derivePairKey(broken.ticket, broken.instanceId)
-  const aad2 = pairAad(broken.instanceId)
-  const badTransport = {
-    send: async () => ({ ok: true, sealed: envelope(Buffer.from(seal(key2, Buffer.from(JSON.stringify({ directoryUrl: 'x' })), aad2))) }),
-  }
-  await assert.rejects(() => pair(broken, badTransport), /缺少总控凭据/)
+test('票据号、票据、线路数量校验沿用共享包口径，长期凭据不带出', () => {
+  assert.throws(() => parseInvitation(invitation({ ticketId: 'too-short' })), { code: 'REMOTE_INVITATION' })
+  assert.throws(() => parseInvitation(invitation({ ticket: 'not-a-key' })), { code: 'REMOTE_INVITATION' })
+  assert.throws(() => parseInvitation(invitation({ routes: [] })), { code: 'REMOTE_INVITATION' })
+  const many = Array.from({ length: 33 }, () => ({ url: 'http://127.0.0.1:1', channel: 'lan' }))
+  assert.throws(() => parseInvitation(invitation({ routes: many })), { code: 'REMOTE_INVITATION' })
+  const leaked = parseInvitation(invitation({
+    directory: { baseUrl: 'https://d', token: 'dir-token', historyKey: 'history-key' },
+  }))
+  assert.equal(leaked.directory, undefined)
 })
 
-test('HKDF 结果与共享协议的固定口径一致', () => {
-  assert.equal(derivePairKey(randomBytes(32).fill(1), 'inst').length, 32)
-  assert.equal(pairAad('inst'), 'pair|v2|inst')
+test('真实配对握手把回包 directory 解成 binding 凭据，请求不带票据明文', async () => {
+  await withPairHost({
+    baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key', extra: 'ignored',
+  }, async (invite, seen) => {
+    const bound = await pair(parseInvitation(invitationUrl(invite)), { name: '启动器侧车', timeoutMs: 3000 })
+    assert.equal(bound.instanceId, 'inst-1')
+    assert.equal(bound.ticket, invite.ticket)
+    assert.equal(bound.credential, 'test-credential')
+    assert.equal(bound.keyId, seen.payload.keyId)
+    assert.deepEqual(bound.directory, {
+      baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key',
+    })
+    assert.equal(bound.routes[0].channel, 'tunnel')
+    assert.equal(seen.payload.name, '启动器侧车')
+    const wire = JSON.stringify(seen.request)
+    assert.equal(wire.includes(invite.ticket), false)
+    assert.equal(wire.includes('dir-token'), false)
+  })
+})
+
+test('回包 directory 字段不完整时 binding 不带总控凭据', async () => {
+  await withPairHost({ baseUrl: 'https://d', token: 't' }, async (invite) => {
+    const bound = await pair(parseInvitation(invitationUrl(invite)))
+    assert.equal(bound.directory, undefined)
+    assert.equal(bound.ticket, invite.ticket)
+  })
+})
+
+test('共享包缺少配对入口时明确报错，不回退到自造协议', async () => {
+  const engine = getRemoteEngine()
+  const originalParse = engine.parseInvitation
+  const originalPair = engine.pairComputer
+  try {
+    engine.parseInvitation = undefined
+    assert.throws(() => parseInvitation(invitation()), /共享连接引擎不可用/)
+    engine.pairComputer = undefined
+    await assert.rejects(() => pair(invitation()), /共享连接引擎不可用/)
+  } finally {
+    engine.parseInvitation = originalParse
+    engine.pairComputer = originalPair
+  }
 })
