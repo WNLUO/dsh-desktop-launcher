@@ -76,7 +76,9 @@ macOS 安装包走两条轨，同一个版本号：
 - `LAUNCHER_SIGNING_KEY`：清单签名私钥（PEM）。公钥写死在侧车里，换钥要发新版。
 - `MACOS_CERT_P12`、`MACOS_CERT_PASSWORD`、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD`：macOS 公证；可选 `MACOS_KEYCHAIN_PASSWORD`、`MACOS_SIGNING_IDENTITY`。
 - `WINDOWS_CERT_P12`、`WINDOWS_CERT_PASSWORD`：Windows 安装包签名，base64 的 PFX。
-- `DIST_BASE_URL`、`DIST_APP_ID`、`DIST_API_TOKEN`：分发平台上传，GitHub 仍是主入口，平台是备用。
+- `DIST_BASE_URL`、`DIST_APP_ID`、`DIST_API_TOKEN`：分发平台上传，GitHub 仍是主入口，平台是备用。平台地址、token 和启动器的两条应用记录已配好；Linux 平台未上线，Linux 包只走 GitHub。
+
+Windows 签名这轮不做：安装包照常产出，首次打开会有 SmartScreen 提示。以后买了代码签名证书，把 `WINDOWS_CERT_P12` 和 `WINDOWS_CERT_PASSWORD` 两项加进来即可，工作流已经接好，缺这两项就自动跳过。
 
 ## 已定事项
 
