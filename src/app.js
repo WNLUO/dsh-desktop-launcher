@@ -1,20 +1,58 @@
 /**
- * 文件用途：设备管理窗的占位交互。
- *
- * 只在内存里维护示例列表，四个入口对应侧车控制口未来的四条命令；本轮不调 IPC，
- * 不解析邀请串，不保存令牌或历史密钥。设备窗口也不在这里创建。
+ * 文件用途：设备管理窗。所有设备操作走 Tauri IPC 到侧车控制口，界面不持有凭据；
+ * 没有 Tauri 桥时明确降级，不拿示例数据假装成功。窗口由主程序按设备独立创建。
  */
 
-const devices = []
 const listElement = document.querySelector('#devices')
 const statusElement = document.querySelector('#status')
+const form = document.querySelector('#add-form')
+const invitationInput = document.querySelector('#invitation')
+
+// Tauri 2 默认只挂 __TAURI_INTERNALS__；显式开了 withGlobalTauri 时才有 __TAURI__。
+const invoke = (() => {
+  if (typeof window.__TAURI__?.invoke === 'function') {
+    return window.__TAURI__.invoke.bind(window.__TAURI__)
+  }
+  if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
+    return window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__)
+  }
+  return null
+})()
+
+let devices = []
+let busy = false
 
 function setStatus(text) {
   statusElement.textContent = text
 }
 
+function errorMessage(error) {
+  if (error instanceof Error) return error.message
+  if (typeof error === 'string') return error
+  return String(error)
+}
+
+async function call(command, args = {}) {
+  if (!invoke) throw new Error('Tauri IPC 不可用，请在启动器里打开设备管理窗')
+  return invoke(command, args)
+}
+
+function button(label, onClick) {
+  const element = document.createElement('button')
+  element.type = 'button'
+  element.textContent = label
+  element.addEventListener('click', () => { void onClick() })
+  return element
+}
+
 function render() {
   listElement.replaceChildren()
+  if (!invoke) {
+    const empty = document.createElement('li')
+    empty.textContent = '无法读取设备列表：当前不在 Tauri 启动器中'
+    listElement.append(empty)
+    return
+  }
   if (devices.length === 0) {
     const empty = document.createElement('li')
     empty.textContent = '暂无设备'
@@ -24,40 +62,71 @@ function render() {
   for (const device of devices) {
     const item = document.createElement('li')
     const name = document.createElement('span')
-    name.textContent = `${device.name}（${device.status}）`
-    const open = document.createElement('button')
-    open.type = 'button'
-    open.textContent = '打开'
-    open.addEventListener('click', () => {
-      // TODO: 调侧车开一次性回环入口，再让显示壳开独立窗口。
-      device.status = '窗口占位，未打开'
-      setStatus(`打开 ${device.name}：待接入侧车`)
-      render()
+    name.textContent = `${device.name || device.instanceId}（${device.status || 'unknown'}）`
+    const instanceId = device.instanceId
+    const open = button('打开', async () => {
+      await runAction(`打开 ${device.name || instanceId}`, async () => {
+        await call('open_device', { instanceId })
+        setStatus(`已打开 ${device.name || instanceId} 的设备窗口`)
+      })
     })
-    const remove = document.createElement('button')
-    remove.type = 'button'
-    remove.textContent = '删除'
-    remove.addEventListener('click', () => {
-      // TODO: 调侧车撤销绑定并关掉对应窗口。
-      devices.splice(devices.indexOf(device), 1)
-      setStatus(`已移除 ${device.name}（仅内存示例）`)
-      render()
+    const remove = button('删除', async () => {
+      await runAction(`删除 ${device.name || instanceId}`, async () => {
+        await call('remove_device', { instanceId })
+        await refresh()
+        setStatus(`已删除 ${device.name || instanceId}`)
+      })
     })
     item.append(name, open, remove)
     listElement.append(item)
   }
 }
 
-document.querySelector('#add-form').addEventListener('submit', (event) => {
-  event.preventDefault()
-  const input = document.querySelector('#invitation')
-  const text = input.value.trim()
-  if (!text) return
-  // TODO: 交给侧车配对；邀请串不落盘、不进日志，长期凭据只在加密回包里取。
-  devices.push({ name: text, status: '待接入', window: null })
-  input.value = ''
-  setStatus('已加入占位列表，未做配对')
+async function runAction(label, action) {
+  if (busy) {
+    setStatus('上一操作还没完成，请稍等')
+    return
+  }
+  busy = true
+  setStatus(`${label}…`)
+  try {
+    await action()
+  } catch (error) {
+    setStatus(`错误：${label}失败：${errorMessage(error)}`)
+  } finally {
+    busy = false
+    render()
+  }
+}
+
+async function refresh() {
+  try {
+    devices = await call('list_devices')
+    setStatus(`已加载 ${devices.length} 台设备`)
+  } catch (error) {
+    devices = []
+    setStatus(`错误：读取设备列表失败：${errorMessage(error)}`)
+  }
   render()
+}
+
+form.addEventListener('submit', (event) => {
+  event.preventDefault()
+  const invitation = invitationInput.value.trim()
+  if (!invitation) return
+  void runAction('添加设备', async () => {
+    // 邀请串只经 IPC 传给侧车，不进状态栏、不落盘、不写日志。
+    await call('add_device', { invitation })
+    invitationInput.value = ''
+    await refresh()
+    setStatus('设备已添加')
+  })
 })
 
+if (!invoke) {
+  form.querySelector('button[type="submit"]').disabled = true
+  invitationInput.disabled = true
+  setStatus('当前不在 Tauri 启动器中，设备接口不可用；请从启动器打开本界面。')
+}
 render()
+if (invoke) void refresh()
