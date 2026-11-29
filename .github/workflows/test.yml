@@ -38,6 +38,12 @@ jobs:
           repository: WNLUO/dsh-remote-engine
           path: .engine
 
+      # 共享包依赖 ws；CI 检出里没有 node_modules，先就地装好，否则侧车加载时
+      # 报「Cannot find module 'ws'」，看起来像共享包没检出，其实是依赖没装。
+      - name: 装共享包依赖
+        run: npm install --ignore-scripts --no-audit --no-fund
+        working-directory: .engine
+
       - name: 版本坐标一致
         run: node scripts/version.mjs --check
 
