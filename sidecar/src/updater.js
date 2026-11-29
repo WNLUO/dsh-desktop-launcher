@@ -1,6 +1,6 @@
 /**
  * 文件用途：启动器更新器。启动时与定期查 GitHub release 上的 launcher-manifest.json，
- * 比本机版本新就回调提示；下载、逐文件 sha256 校验、可选 Ed25519 验签、安装分步走。
+ * 比本机版本新就回调提示；下载、逐文件 sha256 校验、Ed25519 验签、安装分步走。
  * 校验不过不安装；安装失败由调用方提供的 rollback 退回旧版，绝不先删旧包。
  * 纯函数与可注入的网络/落盘函数分开，测试用假体，不建真实 socket、不碰凭据。
  */
@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { readFile, stat, writeFile, mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { UPDATE_PUBLIC_KEY, verifyManifestSignature } from './update-key.js'
 
 export const MANIFEST_FILE = 'launcher-manifest.json'
 export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
@@ -230,6 +231,22 @@ export async function performUpdate(options = {}) {
 }
 
 /**
+ * 默认验签器：先验清单签名，再核对下载文件本身的 sha256。
+ * 验不过返回 false，由 performUpdate 抛统一错误；不读凭据、不写日志。
+ */
+export function createEd25519Verifier(publicKey = UPDATE_PUBLIC_KEY) {
+  return async ({ manifest, asset, file }) => {
+    if (!verifyManifestSignature(manifest, publicKey)) return false
+    try {
+      const actual = createHash('sha256').update(await readFile(file)).digest('hex')
+      return actual.toLowerCase() === String(asset?.sha256 ?? '').toLowerCase()
+    } catch {
+      return false
+    }
+  }
+}
+
+/**
  * 组装定时检查：start 立刻查一次，之后按 interval 轮询；更新动作单独由调用方触发。
  * timers 可注入假体，测试不用真的等几小时。
  */
@@ -239,6 +256,7 @@ export function createUpdater(options = {}) {
     timers = globalThis,
     onUpdateAvailable = () => {},
     onError = () => {},
+    signatureVerifier = createEd25519Verifier(),
     ...deps
   } = options
   let timer = null
@@ -256,7 +274,7 @@ export function createUpdater(options = {}) {
 
   return {
     check,
-    update: (manifest) => performUpdate({ ...deps, manifest }),
+    update: (manifest) => performUpdate({ ...deps, signatureVerifier, manifest }),
     start() {
       if (timer === null) {
         check()
