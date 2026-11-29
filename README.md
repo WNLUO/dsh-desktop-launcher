@@ -81,7 +81,7 @@ JSON 文件刻意不加文件头注释（注释会破坏解析），用途见上
 
 `build.yml` 在五个平台原生 runner 上构建安装包：mac arm64 / x64、linux arm64 / x64、win x64。打 `launcher-v<版本>` 标签时用工作流自带令牌把安装包挂到 GitHub release，不存长期密钥。
 
-分发两条都走：APP 分发系统放安装包和版本清单，按正式 / 测试渠道发；GitHub release 打同样的包。两条渠道必须指向**同一份包、同一个 sha256**，不能平台一份、GitHub 另一份内容不同。分发平台不用为启动器加产品类型，一条应用记录加多版本就够；那侧真正要补的是 Linux 平台支持（白名单、包格式、数据库枚举、前端下拉、对外文档）。Linux 的 x64/arm64 用 `stable-x64` / `stable-arm64` 两条渠道区分，不动分发平台现有的 ABI 判据。
+分发两条都走：GitHub release 是主入口、由 CI 发布；APP 分发系统放同样的包，发版后在本机用 `scripts/sync-platform.mjs` 从 release 拉取再上传（详见发版手册）。两条渠道必须指向**同一份包、同一个 sha256**，不能平台一份、GitHub 另一份内容不同。分发平台不用为启动器加产品类型，一条应用记录加多版本就够；那侧真正要补的是 Linux 平台支持（白名单、包格式、数据库枚举、前端下拉、对外文档）。Linux 的 x64/arm64 用 `stable-x64` / `stable-arm64` 两条渠道区分，不动分发平台现有的 ABI 判据。
 
 打开界面时自动检查一次版本清单，有新版就显示版本对比与更新说明（清单里的 `notes`，参与签名），随后自动下载、校验、安装并重启，不需要用户再去点。下载按清单核对 sha256 和大小，清单带签名时用内置公钥验 Ed25519——离线私钥签名、客户端只放公钥，验不过不装。下载 / 验签 / 安装 / 切换分步走，任一步失败都保持旧版可用，并把失败阶段和原因显示出来；上次更新的结果写在 `~/.dsh/launcher/update-status.json`，下次打开展示一次。
 
@@ -107,7 +107,7 @@ macOS 安装包走两条轨，同一个版本号：
 - `LAUNCHER_SIGNING_KEY`：清单签名私钥（PEM）。公钥写死在侧车里，换钥要发新版。
 - `MACOS_CERT_P12`、`MACOS_CERT_PASSWORD`、`APPLE_ID`、`APPLE_TEAM_ID`、`APPLE_APP_PASSWORD`：macOS 公证；可选 `MACOS_KEYCHAIN_PASSWORD`、`MACOS_SIGNING_IDENTITY`。
 - `WINDOWS_CERT_P12`、`WINDOWS_CERT_PASSWORD`：Windows 安装包签名，base64 的 PFX。
-- `DIST_BASE_URL`、`DIST_APP_ID`、`DIST_API_TOKEN`：分发平台上传，GitHub 仍是主入口，平台是备用。平台地址、token 和启动器的两条应用记录已配好；Linux 平台未上线，Linux 包只走 GitHub。
+- 分发平台：不走 GitHub Actions，发版后在本机跑 `node scripts/sync-platform.mjs --version <版本>`。配置放在 `~/.dsh/launcher/platform.env`（0600，`DIST_BASE_URL` / `DIST_API_TOKEN` / 各平台 App ID）；平台服务器连不上 GitHub，所以由本机拉 release 再上传。Linux 目前没有平台应用记录，只在 GitHub 提供。
 
 Windows 签名这轮不做：安装包照常产出，首次打开会有 SmartScreen 提示。以后买了代码签名证书，把 `WINDOWS_CERT_P12` 和 `WINDOWS_CERT_PASSWORD` 两项加进来即可，工作流已经接好，缺这两项就自动跳过。
 

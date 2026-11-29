@@ -51,6 +51,21 @@ curl -sL https://github.com/WNLUO/dsh-desktop-launcher/releases/latest/download/
 
 要点：release 上资产名与清单里的 `downloadName` 一致；清单带 `notes`、`appName`、`assetBaseUrl`；有签名时用内置公钥验得过。
 
+## 4.5 同步到分发平台（本机执行）
+
+分发平台的服务器连不上 GitHub，GitHub runner 连不上分发平台，所以这一步固定在本机做：
+先从 tag 对应的 release 拉安装包并按清单校验 sha256，再逐个平台上传。
+
+```bash
+node scripts/sync-platform.mjs --version 0.2.2            # 默认 stable、标记为最新
+node scripts/sync-platform.mjs --version 0.2.2 --dry-run  # 只列计划
+```
+
+配置读环境变量，没设时读 `~/.dsh/launcher/platform.env`（KEY=VALUE，0600）：`DIST_BASE_URL`、
+`DIST_API_TOKEN`、`DIST_APP_ID_MACOS`、`DIST_APP_ID_WINDOWS`，Linux 有应用记录后再加 `DIST_APP_ID_LINUX`。
+Linux 目前没有平台应用记录，脚本会跳过并提示。上传后平台会按版本存储，本地缓存在
+`~/.dsh/launcher/release-assets`，可复用。
+
 ## 5. 安装与更新验收
 
 1. 从 release 下载对应平台的包，直接覆盖安装当前电脑的版本（不保留备份）。
@@ -64,5 +79,5 @@ curl -sL https://github.com/WNLUO/dsh-desktop-launcher/releases/latest/download/
 
 - 某一平台腿红：只重跑那条腿；不要重跑整个 build。tag 发布后**禁止**重跑 build —— 它会用未公证包覆盖 release 上已公证的 DMG，并重新生成 `notarized:false` 的清单。要重来就抬版本号。
 - 公证失败：手动触发公证工作流（可传 version），它按 tag 检出、覆盖同名资产、回写清单并重签。
-- 分发平台同步：已改成手动触发。GitHub runner 到平台网络实测全量 `fetch failed`，自动挂会在每次发版时红；需要平台备份时手动 workflow_dispatch，失败不影响 GitHub 下载与更新检查。
+- 分发平台同步失败：不影响 GitHub 下载与更新检查；脚本会逐个报失败的包和 HTTP 状态，修好网络或凭据后重跑同一条命令即可。
 - 缺密钥时按未签名 / 未公证轨先发，不挡下载；具体降级见 ci.md。

@@ -8,13 +8,12 @@
 | `build.yml` 启动器五平台构建 | push（分支 `**`、tag `launcher-v*`）、手动 | 五平台安装包；tag 时统一资产名、核对齐全、生成并签名清单、挂 release |
 | `test.yml` 骨架自检 | push（含 tag）、PR、手动 | 版本坐标、Node 自检、`cargo check --locked`、Windows 腿跑不依赖引擎的测试 |
 | `notarize.yml` macOS 后台公证 | `workflow_run`（build 完成）、手动 | 重编并公证 macOS 两架构，覆盖同名资产、回写 sha256 并重签清单 |
-| `upload-platform.yml` 同步安装包到分发平台 | 仅手动 | 把 release 资产推到分发平台；GitHub runner 到平台网络不稳，不挂在发版流程上 |
 
 ## 依赖顺序
 
 ```
 五平台 build（并行 matrix） → release（唯一清单写者） → 公证（改 sha256/标记后重签）
-分发平台同步：不自动触发，需要时手动跑 workflow_dispatch
+分发平台同步：不在 CI 里跑，发版后在本机执行 scripts/sync-platform.mjs（拉 release 再上传）
 ```
 
 - 五平台 matrix 本来就是一腿一 runner 并行，`fail-fast: false`；跨工作流没有声明式依赖，靠 `workflow_run` 串联。
@@ -38,7 +37,7 @@
 | 清单签名私钥 | 清单不签名，更新器只做 sha256/大小校验 |
 | macOS 证书 / 公证账号 / 钥匙串口令 / 签名身份任一项 | 跳过公证，release 上就是未公证 DMG；更新器仍可安装 |
 | Windows 证书 | 安装包照常产出，首次运行有 SmartScreen 提示 |
-| 分发平台三项 / Linux 的 App ID | 只影响平台同步，GitHub 下载与更新检查不受影响；Linux 未配 ID 时该平台跳过 |
+| 本机 platform.env 里的分发平台配置 / Linux 的 App ID | 只影响本机手动同步那一步，GitHub 下载与更新检查不受影响；Linux 未配 ID 时跳过 |
 
 ## 重跑规则
 
