@@ -3,18 +3,92 @@
  *
  * 绑定关系长期留着，每次访问仍然限时、自动续。总控地址和令牌、实例历史密钥只来自
  * 配对加密回包，只写本机凭据区，不进日志和诊断附件。本轮不落盘、不加密。
+ * 2026-11-29：填入可用实现；绑定表与凭据区分开落盘，凭据文件 0600。
  */
 
+import { mkdir, readFile, rename, unlink, writeFile, chmod } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { randomBytes } from 'node:crypto'
+
+export const DEFAULT_BINDING_DIR = join(homedir(), '.dsh', 'launcher')
+
+/** 环境变量可指定整块绑定目录，便于多实例与自检隔离。 */
+export function resolveBindingDir(dir) {
+  if (typeof dir === 'string' && dir) return dir
+  return process.env.DSH_LAUNCHER_DIR || DEFAULT_BINDING_DIR
+}
+
+/** 实例号当文件名前先编码，保证不会跳出凭据目录。 */
+export function credentialFileFor(instanceId) {
+  return `credentials/${encodeURIComponent(instanceId)}.json`
+}
+
+async function writePrivate(path, value) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const temp = `${path}.${randomBytes(6).toString('hex')}.tmp`
+  await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 })
+  await chmod(temp, 0o600)
+  await rename(temp, path)
+}
+
+async function readJson(path) {
+  try {
+    return JSON.parse(await readFile(path, 'utf8'))
+  } catch (error) {
+    if (error.code === 'ENOENT') return null
+    throw error
+  }
+}
+
+function requireInstanceId(instanceId) {
+  const value = String(instanceId ?? '').trim()
+  if (!value) throw new Error('缺少实例号')
+  return value
+}
+
 export class BindingStore {
+  constructor(options = {}) {
+    this.dir = resolveBindingDir(options.dir)
+    this.indexPath = join(this.dir, 'bindings.json')
+    this._ready = null
+  }
+
+  _init() {
+    if (!this._ready) {
+      this._ready = mkdir(this.dir, { recursive: true, mode: 0o700 })
+    }
+    return this._ready
+  }
+
+  async _rows() {
+    await this._init()
+    const rows = await readJson(this.indexPath)
+    return Array.isArray(rows) ? rows : []
+  }
+
+  async _writeRows(rows) {
+    await writePrivate(this.indexPath, rows)
+  }
+
+  async _credentials(instanceId) {
+    await this._init()
+    return readJson(join(this.dir, credentialFileFor(instanceId)))
+  }
+
   /** @returns {Promise<Array<{instanceId: string, name: string}>>} */
   async list() {
-    throw new Error('BindingStore.list 待实现')
+    const rows = await this._rows()
+    return rows.map(({ instanceId, name }) => ({ instanceId, name }))
   }
 
   /** @returns {Promise<object>} */
   async get(instanceId) {
-    void instanceId
-    throw new Error('BindingStore.get 待实现')
+    const id = requireInstanceId(instanceId)
+    const row = (await this._rows()).find((item) => item.instanceId === id)
+    if (!row) return null
+    const credentials = await this._credentials(id)
+    return { ...row, ...(credentials || {}) }
   }
 
   /**
@@ -23,12 +97,64 @@ export class BindingStore {
    *          directory?: {baseUrl: string, token: string, historyKey: string}}} binding
    */
   async upsertFromPairing(binding) {
-    void binding
-    throw new Error('BindingStore.upsertFromPairing 待实现')
+    if (!binding || typeof binding !== 'object') throw new Error('绑定数据无效')
+    const instanceId = requireInstanceId(binding.instanceId)
+    const routes = Array.isArray(binding.routes) ? binding.routes : []
+    const now = Date.now()
+    await this._init()
+
+    const rows = await this._rows()
+    const at = rows.findIndex((item) => item.instanceId === instanceId)
+    const previous = at >= 0 ? rows[at] : null
+    const row = {
+      instanceId,
+      name: String(binding.name ?? previous?.name ?? instanceId),
+      routes,
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+    }
+    if (at >= 0) rows[at] = row
+    else rows.push(row)
+    await this._writeRows(rows)
+
+    const credentials = {}
+    const old = await this._credentials(instanceId)
+    if (typeof binding.ticket === 'string' && binding.ticket) credentials.ticket = binding.ticket
+    else if (old?.ticket) credentials.ticket = old.ticket
+    if (binding.directory) {
+      const { baseUrl, token, historyKey } = binding.directory
+      if (typeof baseUrl !== 'string' || typeof token !== 'string' || typeof historyKey !== 'string') {
+        throw new Error('总控凭据字段无效')
+      }
+      credentials.directory = { baseUrl, token, historyKey }
+    } else if (old?.directory) {
+      credentials.directory = old.directory
+    }
+    await writePrivate(join(this.dir, credentialFileFor(instanceId)), credentials)
+    return this.get(instanceId)
+  }
+
+  /** 远端回传或总控订阅拿到的新快照覆盖旧候选，不动凭据。 */
+  async updateRoutes(instanceId, routes) {
+    const id = requireInstanceId(instanceId)
+    const rows = await this._rows()
+    const row = rows.find((item) => item.instanceId === id)
+    if (!row) return null
+    row.routes = Array.isArray(routes) ? routes : []
+    row.updatedAt = Date.now()
+    await this._writeRows(rows)
+    return { instanceId: id, routes: row.routes }
   }
 
   async remove(instanceId) {
-    void instanceId
-    throw new Error('BindingStore.remove 待实现')
+    const id = requireInstanceId(instanceId)
+    const rows = await this._rows()
+    await this._writeRows(rows.filter((item) => item.instanceId !== id))
+    try {
+      await unlink(join(this.dir, credentialFileFor(id)))
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+    return { ok: true }
   }
 }

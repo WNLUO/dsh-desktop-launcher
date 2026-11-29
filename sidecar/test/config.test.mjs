@@ -24,6 +24,7 @@ test('控制口端口必须是合法整数', () => {
 })
 
 test('线路表覆盖规格列出的全部通道', () => {
+  // 2026-11-29：按总控契约把通道名收敛成 cloudflare / custom，旧名在选路时做别名映射。
   assert.deepEqual([...CHANNEL_KINDS], [
     'lan',
     'ipv6',
@@ -31,8 +32,8 @@ test('线路表覆盖规格列出的全部通道', () => {
     'tunnel',
     'p2p',
     'tcp',
-    'cloudflare-quick',
-    'third-party',
+    'cloudflare',
+    'custom',
   ])
 })
 

@@ -1,0 +1,85 @@
+/**
+ * 文件用途：会话连接与撤销自检；用注入通道，不连外网。
+ */
+
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import { once } from 'node:events'
+import { connect, getSession, listSessions, disconnect, revokeSessionsForInstance } from '../src/transport.js'
+
+test('注入通道能建会话、收发消息并断开', async () => {
+  let closed = false
+  const channel = {
+    send: async (message) => ({ echo: message.method }),
+    close: async () => { closed = true },
+  }
+  const { sessionId } = await connect(
+    { url: 'http://127.0.0.1:18787', channel: 'lan' },
+    { instanceId: 'inst-1', channel },
+  )
+  const session = getSession(sessionId)
+  assert.equal(session.instanceId, 'inst-1')
+  assert.equal(session.channel, 'lan')
+  assert.deepEqual(await session.send({ method: 'ping' }), { echo: 'ping' })
+  assert.equal(listSessions().some((item) => item.sessionId === sessionId), true)
+  assert.equal(await disconnect(sessionId), true)
+  assert.equal(closed, true)
+  assert.equal(await disconnect(sessionId), false)
+})
+
+test('撤销一个设备的所有会话', async () => {
+  const make = (id) => ({ send: async () => ({}), close: async () => {} })
+  const a = await connect({ url: 'http://127.0.0.1:1' }, { instanceId: 'inst-a', channel: make() })
+  const b = await connect({ url: 'http://127.0.0.1:2' }, { instanceId: 'inst-a', channel: make() })
+  const c = await connect({ url: 'http://127.0.0.1:3' }, { instanceId: 'inst-b', channel: make() })
+  const revoked = await revokeSessionsForInstance('inst-a')
+  assert.deepEqual(revoked.sort(), [a.sessionId, b.sessionId].sort())
+  assert.ok(getSession(c.sessionId))
+  await disconnect(c.sessionId)
+})
+
+test('没有地址就没有会话', async () => {
+  await assert.rejects(() => connect({ url: '' }, {}), /缺少地址/)
+})
+
+test('http 线路用内置通道收发，回环窗口请求能转发到远端', async () => {
+  const upstream = http.createServer((request, response) => {
+    const chunks = []
+    request.on('data', (chunk) => chunks.push(chunk))
+    request.on('end', () => {
+      if (request.url === '/api/pair') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify({ ok: true, from: 'upstream' }))
+        return
+      }
+      response.writeHead(200, { 'content-type': 'text/plain' })
+      response.end(`proxied:${request.url}`)
+    })
+  })
+  upstream.listen(0, '127.0.0.1')
+  await once(upstream, 'listening')
+  const { port } = upstream.address()
+  try {
+    const { sessionId } = await connect({ url: `http://127.0.0.1:${port}`, channel: 'lan' }, { instanceId: 'inst-http' })
+    const session = getSession(sessionId)
+    assert.deepEqual(await session.send({ method: 'POST', path: '/api/pair', sealed: 'x' }), {
+      ok: true, from: 'upstream',
+    })
+
+    const gateway = http.createServer((request, response) => session.handleRequest(request, response))
+    gateway.listen(0, '127.0.0.1')
+    await once(gateway, 'listening')
+    try {
+      const response = await fetch(`http://127.0.0.1:${gateway.address().port}/page`)
+      assert.equal(await response.text(), 'proxied:/page')
+    } finally {
+      gateway.close()
+      await once(gateway, 'close')
+    }
+    await disconnect(sessionId)
+  } finally {
+    upstream.close()
+    await once(upstream, 'close')
+  }
+})
