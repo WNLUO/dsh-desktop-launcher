@@ -505,7 +505,7 @@ fn launch_installer(file: &Path) -> Result<(), String> {
         match extension.as_str() {
             // 不带 /quiet，让用户看得到安装界面。
             "msi" => spawn_installer(Command::new("msiexec").arg("/i").arg(file)),
-            "exe" => spawn_installer(Command::new(file)),
+            "exe" => spawn_installer(&mut Command::new(file)),
             _ => Err("暂不支持这种 Windows 更新包".into()),
         }
     }
