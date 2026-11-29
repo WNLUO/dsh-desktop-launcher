@@ -129,13 +129,21 @@ jobs:
             }
             return out.sort((a, b) => a.key.localeCompare(b.key))
           }
-          const platformOf = (key) =>
-            key.startsWith('darwin-') ? 'macos'
-              : key.startsWith('win32-') ? 'windows'
-                : key.startsWith('linux-') ? 'linux' : null
-          const channelOf = (key) =>
-            key.startsWith('linux-x64/') ? 'stable-x64'
-              : key.startsWith('linux-arm64/') ? 'stable-arm64' : 'stable'
+          // GitHub release 的资产是平铺的，文件名里没有 darwin-/win32- 这种目录前缀，
+          // 只能按扩展名判平台、按架构关键字判渠道。
+          const platformOf = (key) => {
+            const name = path.basename(key).toLowerCase()
+            if (name.endsWith('.dmg')) return 'macos'
+            if (name.endsWith('.msi') || name.endsWith('.exe')) return 'windows'
+            if (name.endsWith('.appimage') || name.endsWith('.deb') || name.endsWith('.tar.gz')) return 'linux'
+            return null
+          }
+          const channelOf = (key) => {
+            const name = path.basename(key).toLowerCase()
+            if (name.includes('aarch64') || name.includes('arm64')) return 'stable-arm64'
+            if (name.includes('amd64') || name.includes('x64')) return 'stable-x64'
+            return 'stable'
+          }
 
           // 用 Node 内置 fetch / FormData / Blob，不装任何 npm 依赖。
           async function upload(platform, file, filename, channel) {
