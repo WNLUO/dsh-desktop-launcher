@@ -1,0 +1,214 @@
+# 文件用途：把 GitHub release 上的启动器安装包同步到 APP 分发平台。
+#
+# 主/备关系：GitHub release 是安装包的主入口，分发平台只是备用。平台上传失败要让这一步
+# 红出来、有人来处理，但绝不能回删 GitHub release —— 主入口一旦被删，两条路一起断。
+#
+# Linux 暂未上线：分发平台的 Linux 平台支持代码已在那侧本地提交，还没推到线上；所以
+# linux-x64 / linux-arm64 的包这轮只留在 GitHub release，平台侧先跳过并在 summary 说明。
+# 映射与渠道（stable-x64 / stable-arm64）先写在这里，等平台上线后把跳过分支去掉即可。
+#
+# 本轮只新建这一个工作流文件，不执行、不编译、不 push。
+
+name: 同步安装包到分发平台
+
+on:
+  workflow_run:
+    workflows: ['启动器五平台构建']
+    types: [completed]
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（launcher-v<版本> 的版本部分；留空则按构建 tag 取）
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  upload-platform:
+    name: 上传安装包到分发平台
+    # 跟公证一样只跟 tag 构建；分支构建不往平台传包。
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'launcher-v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.8.1'
+
+      - name: 取版本号与 release tag
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+            if [ -z "$v" ]; then v=$(node -p "require('./version.json').version"); fi
+          else
+            # workflow_run 的 GITHUB_REF_NAME 是默认分支，tag 在 head_branch 上。
+            v="${{ github.event.workflow_run.head_branch }}"
+            v="${v#launcher-v}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "tag=launcher-v$v" >> "$GITHUB_OUTPUT"
+
+      # 密钥缺一样就整段跳过：GitHub release 仍是主入口，不能因为备用没配好挡住发布。
+      - name: 检查分发平台密钥
+        id: creds
+        env:
+          DIST_BASE_URL: ${{ secrets.DIST_BASE_URL }}
+          DIST_APP_ID: ${{ secrets.DIST_APP_ID }}
+          DIST_API_TOKEN: ${{ secrets.DIST_API_TOKEN }}
+        run: |
+          if [ -z "$DIST_BASE_URL" ] || [ -z "$DIST_APP_ID" ] || [ -z "$DIST_API_TOKEN" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "分发平台密钥不齐（BASE_URL / APP_ID / API_TOKEN 缺一不可），整段跳过；GitHub release 是主入口" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载该 tag 的全部 release 资产
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets --clobber
+          echo "已下载 $TAG 的资产：" >> "$GITHUB_STEP_SUMMARY"
+          find release-assets -type f | sort | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
+
+      # 只调 POST /api/open/apps/{id}/versions（ci:write）。真实 multipart 字段以
+      # rust/src/api/versions/upload.rs 为准：必填 file / version_name / build_number，
+      # 可选 channel / is_public / is_latest / status，文本字段按字符串传。
+      # 平台按 apps.platform 校验安装包扩展名，所以一个 App 记录只收对应平台的包；
+      # 若 macOS / Windows 是两条记录，可用可选 secret 分别指定，缺省都回落到 DIST_APP_ID。
+      - name: 按平台上传安装包并尝试清单
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          DIST_BASE_URL: ${{ secrets.DIST_BASE_URL }}
+          DIST_APP_ID: ${{ secrets.DIST_APP_ID }}
+          DIST_API_TOKEN: ${{ secrets.DIST_API_TOKEN }}
+          DIST_APP_ID_MACOS: ${{ secrets.DIST_APP_ID_MACOS }}
+          DIST_APP_ID_WINDOWS: ${{ secrets.DIST_APP_ID_WINDOWS }}
+          DIST_APP_ID_LINUX: ${{ secrets.DIST_APP_ID_LINUX }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync, readdirSync, statSync } from 'node:fs'
+          import path from 'node:path'
+
+          const note = (line) => appendFileSync(process.env.GITHUB_STEP_SUMMARY, line + '\n')
+          const base = process.env.DIST_BASE_URL.replace(/\/+$/, '')
+          const token = process.env.DIST_API_TOKEN
+          const version = process.env.VERSION
+          const appIds = {
+            macos: process.env.DIST_APP_ID_MACOS || process.env.DIST_APP_ID,
+            windows: process.env.DIST_APP_ID_WINDOWS || process.env.DIST_APP_ID,
+            linux: process.env.DIST_APP_ID_LINUX || process.env.DIST_APP_ID,
+          }
+          const accepted = {
+            macos: ['.dmg', '.zip'],
+            windows: ['.msi', '.exe', '.zip'],
+            linux: ['.appimage', '.deb', '.tar.gz'],
+          }
+
+          function walk(dir, root = dir) {
+            const out = []
+            for (const name of readdirSync(dir)) {
+              const full = path.join(dir, name)
+              if (statSync(full).isDirectory()) out.push(...walk(full, root))
+              else out.push({ key: path.relative(root, full).split(path.sep).join('/'), file: full })
+            }
+            return out.sort((a, b) => a.key.localeCompare(b.key))
+          }
+          const platformOf = (key) =>
+            key.startsWith('darwin-') ? 'macos'
+              : key.startsWith('win32-') ? 'windows'
+                : key.startsWith('linux-') ? 'linux' : null
+          const channelOf = (key) =>
+            key.startsWith('linux-x64/') ? 'stable-x64'
+              : key.startsWith('linux-arm64/') ? 'stable-arm64' : 'stable'
+
+          // 用 Node 内置 fetch / FormData / Blob，不装任何 npm 依赖。
+          async function upload(platform, file, filename, channel) {
+            const form = new FormData()
+            form.set('file', new Blob([readFileSync(file)]), filename)
+            form.set('version_name', version)
+            form.set('build_number', version)
+            form.set('channel', channel)
+            form.set('is_public', 'true')
+            form.set('is_latest', 'true')
+            form.set('status', 'active')
+            const res = await fetch(`${base}/api/open/apps/${appIds[platform]}/versions`, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+              body: form,
+            })
+            const text = await res.text()
+            let payload = null
+            try { payload = JSON.parse(text) } catch { /* 非 JSON 一律按失败处理 */ }
+            return { ok: res.ok && !!payload?.data, status: res.status, body: text }
+          }
+
+          const assets = walk('release-assets')
+          let uploaded = 0
+          let failed = 0
+          let skippedLinux = 0
+
+          for (const asset of assets) {
+            const platform = platformOf(asset.key)
+            if (!platform) continue // launcher-manifest.json 后面单独处理
+            if (platform === 'linux') {
+              // Linux 平台暂未上线：包只在 GitHub release，平台侧跳过、不回删 release。
+              skippedLinux++
+              continue
+            }
+            const lower = asset.key.toLowerCase()
+            if (!accepted[platform].some((ext) => lower.endsWith(ext))) {
+              note(`- 跳过 ${asset.key}：扩展名不在 ${platform} 的允许列表里`)
+              continue
+            }
+            const channel = channelOf(asset.key)
+            const result = await upload(platform, asset.file, path.basename(asset.file), channel)
+            if (result.ok) {
+              uploaded++
+              note(`- 已上传 ${asset.key} → ${platform} / ${channel}`)
+            } else {
+              console.error(`上传失败 ${asset.key}：HTTP ${result.status} ${result.body}`)
+              failed++
+              note(`- 失败 ${asset.key}：HTTP ${result.status}，GitHub release 资产不受影响`)
+            }
+          }
+          if (skippedLinux) {
+            note(`- Linux 平台暂未上线，跳过 ${skippedLinux} 个 Linux 安装包；GitHub release 是当前 Linux 唯一入口`)
+          }
+
+          // 清单作为文本文件也尝试传一份；平台只收安装包，.json 会被扩展名校验挡住。
+          // 这是预期内的跳过，不算失败；其它错误（鉴权、网络）才让这一步红。
+          const manifest = assets.find((a) => a.key === 'launcher-manifest.json')
+          if (manifest) {
+            const result = await upload('macos', manifest.file, path.basename(manifest.file), 'stable')
+            if (result.ok) {
+              uploaded++
+              note('- 已上传 launcher-manifest.json（文本文件）')
+            } else if (result.status === 400 && result.body.includes('只允许上传')) {
+              note('- launcher-manifest.json 作为文本文件尝试过，但平台不接受 .json，跳过；清单仍在 GitHub release')
+            } else {
+              console.error(`清单上传失败：HTTP ${result.status} ${result.body}`)
+              failed++
+              note(`- 清单上传失败：HTTP ${result.status}，GitHub release 资产不受影响`)
+            }
+          }
+
+          note(`平台同步完成：成功 ${uploaded} 个，失败 ${failed} 个`)
+          // 主入口 GitHub release 绝不回删；平台失败只让这一步可见。
+          if (failed) process.exit(1)
+          NODE

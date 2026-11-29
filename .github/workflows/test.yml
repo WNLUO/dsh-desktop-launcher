@@ -48,7 +48,7 @@ jobs:
         run: node scripts/version.mjs --check
 
       - name: 侧车纯逻辑检查
-        run: node --test sidecar/test/*.test.mjs
+        run: node --test sidecar/test/*.test.mjs scripts/*.test.mjs
         env:
           DSH_REMOTE_ENGINE: .engine/index.cjs
 

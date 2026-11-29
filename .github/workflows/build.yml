@@ -77,14 +77,30 @@ jobs:
           node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')); if (c.build.frontendDist!=='../src') throw new Error('frontendDist 不是 ../src'); for (const f of ['src/index.html','src/app.js','src/style.css']) if (!fs.existsSync(f)) throw new Error('缺少 '+f)"
           test -f sidecar/src/index.js
 
+      # 侧车配对走共享连接引擎。发布包里不能靠「本机恰好装了插件」这种前提，
+      # 所以从共享包仓库取源码和依赖，随安装包一起带走；等 npm 包发布后可以换成
+      # sidecar 里直接 npm install，但产物结构不变。
+      - name: 取共享连接引擎
+        uses: actions/checkout@v4
+        with:
+          repository: WNLUO/dsh-remote-engine
+          path: .engine
+
+      - name: 装共享连接引擎依赖
+        working-directory: .engine
+        run: npm install --ignore-scripts --no-audit --no-fund
+
       # tauri.conf.json 不在本轮改动范围内，构建时用临时合并配置把侧车脚本打进资源目录；
-      # 主程序按 sidecar/src/index.js 在 resource_dir 下找入口。
+      # 主程序按 sidecar/src/index.js 在 resource_dir 下找入口。共享包放在侧车的
+      # node_modules 下，侧车按包名就能加载，不用依赖机器上的全局路径。
       - name: 把侧车放进随包资源
         working-directory: src-tauri
         run: |
-          mkdir -p sidecar
+          mkdir -p sidecar/node_modules/dsh-remote-engine
           cp ../sidecar/package.json sidecar/package.json
           cp -R ../sidecar/src sidecar/src
+          cp -R ../.engine/. sidecar/node_modules/dsh-remote-engine/
+          rm -rf sidecar/node_modules/dsh-remote-engine/.git
           printf '%s\n' '{"bundle":{"resources":["sidecar"]}}' > bundle-resources.json
 
       # Tauri CLI 只在流水线里临时用一次，不写进 package.json，也不装本地原生依赖。
@@ -92,8 +108,40 @@ jobs:
         working-directory: src-tauri
         run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} --config bundle-resources.json
 
+      # 凭据到位前不签名，SmartScreen 会拦首次安装；凭据齐了就在同一个 MSI 上原地签，
+      # 签完再进 stage，release 清单算的自然是签名后的 sha256。
+      - name: 检查 Windows 签名凭据
+        id: winsign
+        if: matrix.platform == 'win32-x64'
+        env:
+          CERT: ${{ secrets.WINDOWS_CERT_P12 }}
+          PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if [ -z "$CERT" ] || [ -z "$PASS" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Windows 签名凭据不齐，产出未签名 MSI" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 给 Windows 安装包签名
+        if: matrix.platform == 'win32-x64' && steps.winsign.outputs.ready == 'true'
+        shell: pwsh
+        env:
+          CERT: ${{ secrets.WINDOWS_CERT_P12 }}
+          PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'win-cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT))
+          $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object FullName -like '*\x64\signtool.exe' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw '找不到 signtool.exe' }
+          Get-ChildItem src-tauri/target/release/bundle/msi/*.msi | ForEach-Object {
+            & $signtool sign /f $pfx /p $env:PASS /fd sha256 /tr http://timestamp.digicert.com /td sha256 $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "签名失败：$($_.Name)" }
+          }
+
       # TODO: 随包 Node 运行时与 tailcat 二进制还没接进来，当前退回系统 node。
-      # TODO: macOS 公证、Windows 签名凭据到位后在这里接上，否则系统拦安装。
       # 按平台分目录再上传，release 清单的键才是 darwin-arm64/...、linux-x64/...，
       # 更新器靠这个前缀选当前平台的资产。
       - name: 按平台整理发布资产
@@ -142,6 +190,18 @@ jobs:
       # 把同版本资产的 sha256 与标记改掉，版本号不变。APP 分发平台上传时要用同一份包。
       - name: 生成版本清单
         run: node scripts/manifest.mjs generate release-assets launcher-manifest.json
+
+      # 清单签名放在最后：公证工作流回写 sha256 后会用同一把私钥重签，版本号不变。
+      # 没配私钥就不签，更新器按「有签名才验」的规矩办；sha256 校验照样在。
+      - name: 给版本清单签名
+        env:
+          LAUNCHER_SIGNING_KEY: ${{ secrets.LAUNCHER_SIGNING_KEY }}
+        run: |
+          if [ -z "$LAUNCHER_SIGNING_KEY" ]; then
+            echo "签名私钥未配置，清单不签名" >> "$GITHUB_STEP_SUMMARY"
+          else
+            node scripts/sign.mjs sign launcher-manifest.json
+          fi
 
       # TODO: Linux 资产按 stable-x64 / stable-arm64 两条渠道命名并做好上传准备；
       #       同一份包、同一个 sha256，分发平台那侧的代码不动，以 GitHub release 为主入口。

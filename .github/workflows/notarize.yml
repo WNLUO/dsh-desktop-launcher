@@ -118,6 +118,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.ver.outputs.version }}
+          LAUNCHER_SIGNING_KEY: ${{ secrets.LAUNCHER_SIGNING_KEY }}
         run: |
           set -euo pipefail
           tag="launcher-v$VERSION"
@@ -131,4 +132,10 @@ jobs:
           for dmg in release-assets/*.dmg; do
             node scripts/manifest.mjs mark-notarized launcher-manifest.json "$dmg"
           done
+          # sha256 变了，原来那份签名就失效了，用同一把私钥重签再覆盖清单。
+          if [ -n "$LAUNCHER_SIGNING_KEY" ]; then
+            node scripts/sign.mjs sign launcher-manifest.json
+          else
+            echo "签名私钥未配置，公证后的清单不带签名" >> "$GITHUB_STEP_SUMMARY"
+          fi
           gh release upload "$tag" launcher-manifest.json --clobber
