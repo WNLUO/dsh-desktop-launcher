@@ -93,7 +93,9 @@ export class BindingStore {
 
   /**
    * 只接受配对加密回包里解出的字段；邀请串本身不含长期凭据，不能从这里写。
-   * @param {{instanceId: string, name: string, ticket: string, routes: unknown[],
+   * credential/deviceKey/keyId 也要落盘：后续开流握手要用，光有 ticket 不够。
+   * @param {{instanceId: string, name: string, ticket?: string, routes: unknown[],
+   *          credential?: string, deviceKey?: string, keyId?: string,
    *          directory?: {baseUrl: string, token: string, historyKey: string}}} binding
    */
   async upsertFromPairing(binding) {
@@ -121,6 +123,11 @@ export class BindingStore {
     const old = await this._credentials(instanceId)
     if (typeof binding.ticket === 'string' && binding.ticket) credentials.ticket = binding.ticket
     else if (old?.ticket) credentials.ticket = old.ticket
+    // 开流握手的设备凭据，缺一不可；沿用旧值时不覆盖，避免重配失败把能用的凭据清掉。
+    for (const field of ['credential', 'deviceKey', 'keyId']) {
+      if (typeof binding[field] === 'string' && binding[field]) credentials[field] = binding[field]
+      else if (old?.[field]) credentials[field] = old[field]
+    }
     if (binding.directory) {
       const { baseUrl, token, historyKey } = binding.directory
       if (typeof baseUrl !== 'string' || typeof token !== 'string' || typeof historyKey !== 'string') {

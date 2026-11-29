@@ -22,6 +22,9 @@ const binding = {
   instanceId: 'inst-1',
   name: '书房电脑',
   ticket: 'ticket-1',
+  credential: 'device-cred-1',
+  deviceKey: 'device-key-1',
+  keyId: 'a1b2c3d4e5f60718',
   routes: [{ url: 'http://192.168.1.7:18787', channel: 'lan' }],
   directory: { baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key' },
 }
@@ -33,10 +36,14 @@ test('绑定与凭据分开落盘，凭据文件权限 0600', async () => {
     assert.equal(row.name, '书房电脑')
     assert.deepEqual(row.directory, binding.directory)
     assert.equal(row.ticket, 'ticket-1')
+    assert.equal(row.credential, binding.credential)
+    assert.equal(row.deviceKey, 'device-key-1')
+    assert.equal(row.keyId, 'a1b2c3d4e5f60718')
 
     const index = await readFile(join(dir, 'bindings.json'), 'utf8')
     assert.ok(!index.includes('dir-token'))
     assert.ok(!index.includes('history-key'))
+    assert.ok(!index.includes(binding.credential))
     assert.equal((await stat(join(dir, 'bindings.json'))).mode & 0o777, 0o600)
     const credentialPath = join(dir, credentialFileFor('inst-1'))
     assert.equal((await stat(credentialPath)).mode & 0o777, 0o600)

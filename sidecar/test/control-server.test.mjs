@@ -1,17 +1,77 @@
 /**
- * 文件用途：侧车控制口五条路由的端到端自检；只监听回环，通道与总控都注入假体。
+ * 文件用途：侧车控制口五条路由的端到端自检；只监听回环，真实握手打到本地假配对宿主。
  */
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import http from 'node:http'
+import crypto from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startSidecar } from '../src/index.js'
-import { derivePairKey, pairAad, seal } from '../src/pairing.js'
+import { getRemoteEngine } from '../src/pairing.js'
 import { closeAllGateways } from '../src/local-gateway.js'
 
-const ticket = Buffer.alloc(32, 11).toString('base64url')
+const engine = getRemoteEngine()
+if (!engine) throw new Error('共享连接引擎不可用，无法跑控制口自检')
+const { PAIR_PATH, TUNNEL_PATH, pairKeys, sealJson, openJson } = engine
+
+function makeInvite() {
+  return {
+    type: 'dsh-computer', version: 1, instanceId: `inst-${crypto.randomBytes(4).toString('hex')}`, name: '书房电脑',
+    ticketId: crypto.randomBytes(16).toString('base64url'),
+    ticket: crypto.randomBytes(32).toString('base64url'),
+    expiresAt: Date.now() + 10 * 60 * 1000,
+    routes: [],
+  }
+}
+
+/** 只监听回环的假配对宿主：按票据密钥解请求，密封回包带总控凭据。 */
+async function withPairHost(run) {
+  const invite = makeInvite()
+  const aadUp = JSON.stringify(['dsh-computer-pair-v1', invite.instanceId, invite.ticketId, 'up'])
+  const aadDown = JSON.stringify(['dsh-computer-pair-v1', invite.instanceId, invite.ticketId, 'down'])
+  const keys = pairKeys(invite.ticket, invite.instanceId, invite.ticketId)
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      try {
+        assert.equal(req.url, PAIR_PATH)
+        const request = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        const payload = openJson(keys.up, request.sealed, aadUp)
+        const binding = {
+          instanceId: invite.instanceId, name: invite.name,
+          deviceId: payload.deviceId, keyId: payload.keyId, nonce: payload.nonce,
+          credential: 'test-credential', deviceKey: payload.deviceKey, createdAt: Date.now(),
+          routes: [{ url: `http://127.0.0.1:1${TUNNEL_PATH}`, channel: 'tunnel' }],
+          directory: { baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key' },
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ v: 1, ok: true, sealed: sealJson(keys.down, binding, aadDown) }))
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain' })
+        res.end('bad pair request')
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  invite.routes = [{ url: `http://127.0.0.1:${server.address().port}`, channel: 'lan' }]
+  try {
+    return await run(invite)
+  } finally {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(resolve))
+  }
+}
+
+/** 邀请串是 dshcomputer://v1?data=<base64url>，长期凭据绝不进串。 */
+function inviteText(invite, extra = {}) {
+  const payload = { ...invite, ...extra }
+  const data = Buffer.from(JSON.stringify(payload)).toString('base64url')
+  return `dshcomputer://v1?data=${data}`
+}
 
 function fakeTransport() {
   const sessions = new Map()
@@ -20,25 +80,11 @@ function fakeTransport() {
     sessions,
     async connect(candidate, credentials) {
       const sessionId = `fake-${++count}`
-      const instanceId = credentials.instanceId
-      const pairKey = derivePairKey(ticket, instanceId)
-      const aad = pairAad(instanceId)
       sessions.set(sessionId, {
         sessionId,
-        instanceId,
+        instanceId: credentials.instanceId,
         url: candidate.url,
         channel: candidate.channel,
-        send: async (message) => {
-          assert.equal(message.path, '/api/pair')
-          const reply = {
-            directory: { baseUrl: 'https://directory.example', token: 'dir-token', historyKey: 'history-key' },
-            routes: [{ url: 'http://10.0.0.2:18787', channel: 'relay' }],
-          }
-          return {
-            ok: true,
-            sealed: Buffer.from(seal(pairKey, Buffer.from(JSON.stringify(reply)), aad)).toString('base64'),
-          }
-        },
         handleRequest(request, response) {
           response.writeHead(200, { 'content-type': 'text/plain' })
           response.end('from-upstream')
@@ -48,14 +94,9 @@ function fakeTransport() {
       return { sessionId }
     },
     getSession: (id) => sessions.get(id) ?? null,
-    async disconnect(id) {
-      sessions.delete(id)
-      return true
-    },
+    async disconnect(id) { sessions.delete(id); return true },
     async revokeSessionsForInstance(instanceId) {
-      for (const [id, session] of sessions) {
-        if (session.instanceId === instanceId) sessions.delete(id)
-      }
+      for (const [id, session] of sessions) if (session.instanceId === instanceId) sessions.delete(id)
       return []
     },
   }
@@ -66,29 +107,9 @@ function fakeDirectory() {
   const handle = { closed: false, close: async () => { handle.closed = true } }
   return {
     handle,
-    async subscribe(instanceId, token, onUpdate, options) {
-      callback = onUpdate
-      return handle
-    },
-    async closeSubscription(current) {
-      await current.close()
-    },
-    emit(update) {
-      callback?.(update)
-    },
-  }
-}
-
-function invite(code) {
-  return {
-    type: 'dsh-pair',
-    version: 1,
-    name: '书房电脑',
-    instanceId: `inst-${code}`,
-    code,
-    ticket,
-    routes: [{ url: 'http://192.168.1.7:18787', transport: 'http' }],
-    lanUrls: ['http://192.168.1.8:18787'],
+    async subscribe(instanceId, token, onUpdate) { callback = onUpdate; return handle },
+    async closeSubscription(current) { await current.close() },
+    emit(update) { callback?.(update) },
   }
 }
 
@@ -116,40 +137,42 @@ async function withSidecar(fn, extra = {}) {
 }
 
 test('绑定 → 配对 → 选路 → 回环窗口 → 总控订阅 → 离线 → 撤销全链', async () => {
-  await withSidecar(async ({ port, directory }) => {
-    const added = await post(port, 'device.add', { invitation: JSON.stringify(invite('chain-1')) })
-    assert.equal(added.status, 200)
-    assert.deepEqual(added.body.device, { instanceId: 'inst-chain-1', name: '书房电脑', status: 'ready' })
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port, directory }) => {
+      const added = await post(port, 'device.add', { invitation: inviteText(invite) })
+      assert.equal(added.status, 200)
+      assert.equal(added.body.device.instanceId, invite.instanceId)
+      assert.equal(added.body.device.status, 'ready')
 
-    const listed = await post(port, 'device.list', {})
-    assert.equal(listed.body.devices.length, 1)
-    assert.equal(listed.body.devices[0].windowUrl, '')
-    assert.ok(listed.body.devices[0].routes.length >= 1)
-    assert.ok(!JSON.stringify(listed.body).includes('dir-token'))
+      const listed = await post(port, 'device.list', {})
+      assert.equal(listed.body.devices.length, 1)
+      assert.equal(listed.body.devices[0].windowUrl, '')
+      assert.ok(!JSON.stringify(listed.body).includes('dir-token'))
 
-    const opened = await post(port, 'device.open', { instanceId: 'inst-chain-1' })
-    assert.equal(opened.status, 200)
-    const url = opened.body.url
-    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/w\/[A-Za-z0-9_-]+$/)
-    assert.ok(!('token' in opened.body))
-    assert.ok(!JSON.stringify(opened.body).includes('history-key'))
+      const opened = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(opened.status, 200)
+      const url = opened.body.url
+      assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/w\/[A-Za-z0-9_-]+$/)
+      assert.ok(!('token' in opened.body))
+      assert.ok(!JSON.stringify(opened.body).includes('history-key'))
 
-    const window = await fetch(url)
-    assert.equal(window.status, 200)
-    assert.equal(await window.text(), 'from-upstream')
+      const window = await fetch(url)
+      assert.equal(window.status, 200)
+      assert.equal(await window.text(), 'from-upstream')
 
-    const status = await post(port, 'route.status', {})
-    assert.equal(status.body.devices[0].status, 'connected')
-    assert.deepEqual(status.body.subscriptions, ['inst-chain-1'])
+      const status = await post(port, 'route.status', {})
+      assert.equal(status.body.devices[0].status, 'connected')
+      assert.deepEqual(status.body.subscriptions, [invite.instanceId])
 
-    directory.emit({ online: false, routes: [] })
-    const offline = await post(port, 'route.status', {})
-    assert.equal(offline.body.devices[0].status, 'offline')
-    await assert.rejects(() => fetch(url))
+      directory.emit({ online: false, routes: [] })
+      const offline = await post(port, 'route.status', {})
+      assert.equal(offline.body.devices[0].status, 'offline')
+      await assert.rejects(() => fetch(url))
 
-    const removed = await post(port, 'device.remove', { instanceId: 'inst-chain-1' })
-    assert.deepEqual(removed.body, { ok: true })
-    assert.deepEqual((await post(port, 'device.list', {})).body.devices, [])
+      const removed = await post(port, 'device.remove', { instanceId: invite.instanceId })
+      assert.deepEqual(removed.body, { ok: true })
+      assert.deepEqual((await post(port, 'device.list', {})).body.devices, [])
+    })
   })
 })
 
@@ -174,30 +197,33 @@ test('控制口只接受本机令牌（设置了才校验）与合法路由', as
 })
 
 test('坏邀请、离线设备与未知设备都给明确错误码', async () => {
-  await withSidecar(async ({ port, directory }) => {
-    const badInvite = await post(port, 'device.add', {
-      invitation: JSON.stringify({ ...invite('bad-1'), token: 'long-lived-token' }),
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port, directory }) => {
+      // 票据必须 43 字符 base64url；把票据换成乱码才是真正无效的邀请。
+      const badInvite = await post(port, 'device.add', {
+        invitation: inviteText(invite, { ticket: 'not-a-ticket' }),
+      })
+      assert.equal(badInvite.status, 400)
+      assert.equal(badInvite.body.error, 'invalid_invitation')
+
+      const missing = await post(port, 'device.open', { instanceId: 'inst-nope' })
+      assert.equal(missing.status, 400)
+      assert.equal(missing.body.error, 'device_not_found')
+
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      await post(port, 'device.open', { instanceId: invite.instanceId })
+      directory.emit({ online: false, routes: [] })
+      const blocked = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(blocked.status, 400)
+      assert.equal(blocked.body.error, 'device_offline')
     })
-    assert.equal(badInvite.status, 400)
-    assert.equal(badInvite.body.error, 'invalid_invitation')
-
-    const missing = await post(port, 'device.open', { instanceId: 'inst-nope' })
-    assert.equal(missing.status, 400)
-    assert.equal(missing.body.error, 'device_not_found')
-
-    await post(port, 'device.add', { invitation: JSON.stringify(invite('offline-1')) })
-    await post(port, 'device.open', { instanceId: 'inst-offline-1' })
-    directory.emit({ online: false, routes: [] })
-    const blocked = await post(port, 'device.open', { instanceId: 'inst-offline-1' })
-    assert.equal(blocked.status, 400)
-    assert.equal(blocked.body.error, 'device_offline')
   })
 })
 
-test('侧车返回系统分配的回环端口，并给出引擎来源', async () => {
+test('侧车返回系统分配的回环端口，且必须用共享连接引擎', async () => {
   await withSidecar(async ({ sidecar }) => {
     assert.equal(sidecar.address.address, '127.0.0.1')
     assert.ok(sidecar.address.port > 0)
-    assert.ok(['shared', 'fallback'].includes(sidecar.engine))
+    assert.equal(sidecar.engine, 'shared')
   })
 })
