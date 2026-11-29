@@ -28,6 +28,7 @@ test('五个目标的压缩包与固定落盘位置', () => {
   for (const [target, [ext, output]] of Object.entries(cases)) {
     const spec = specForTarget(target)
     assert.equal(spec.archive, `node-v${NODE_VERSION}-${target.replace('win32', 'win')}.${ext}`)
+    assert.equal(spec.folder, path.basename(spec.archive, `.${ext}`))
     assert.equal(spec.output, output, `${target} 的落盘位置必须匹配 lib.rs 的候选路径`)
     assert.equal(spec.unix, target !== 'win32-x64')
   }

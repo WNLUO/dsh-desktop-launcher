@@ -22,35 +22,40 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const NODE_VERSION = '26.8.1'
 const DIST_URL = `https://nodejs.org/dist/v${NODE_VERSION}/`
 
-// 每个目标只列压缩包、包内二进制路径、落到资源目录的相对位置和是否需要可执行位。
-// 落盘位置与 lib.rs 的 node_command 候选一一对应。
+// 每个目标只列压缩包、包内目录与二进制路径、落到资源目录的相对位置和是否需要可执行位。
+// 落盘位置与 lib.rs 的 node_command 候选一一对应；包内目录名不能从 target 推（win32 -> win）。
 const TARGETS = {
   'darwin-arm64': {
     archive: `node-v${NODE_VERSION}-darwin-arm64.tar.gz`,
+    folder: `node-v${NODE_VERSION}-darwin-arm64`,
     binary: 'bin/node',
     output: 'bin/node',
     unix: true,
   },
   'darwin-x64': {
     archive: `node-v${NODE_VERSION}-darwin-x64.tar.gz`,
+    folder: `node-v${NODE_VERSION}-darwin-x64`,
     binary: 'bin/node',
     output: 'bin/node',
     unix: true,
   },
   'linux-arm64': {
     archive: `node-v${NODE_VERSION}-linux-arm64.tar.xz`,
+    folder: `node-v${NODE_VERSION}-linux-arm64`,
     binary: 'bin/node',
     output: 'bin/node',
     unix: true,
   },
   'linux-x64': {
     archive: `node-v${NODE_VERSION}-linux-x64.tar.xz`,
+    folder: `node-v${NODE_VERSION}-linux-x64`,
     binary: 'bin/node',
     output: 'bin/node',
     unix: true,
   },
   'win32-x64': {
     archive: `node-v${NODE_VERSION}-win-x64.zip`,
+    folder: `node-v${NODE_VERSION}-win-x64`,
     binary: 'node.exe',
     output: 'node.exe',
     unix: false,
@@ -149,7 +154,7 @@ export async function bundleNode(target, outDir, download = defaultDownload) {
     const extraction = extractCommand(spec, work)
     execFileSync(extraction.command, extraction.args,
       extraction.useCwd ? { cwd: work } : undefined)
-    const source = path.join(unpacked, `node-v${NODE_VERSION}-${target}`, spec.binary)
+    const source = path.join(unpacked, spec.folder, spec.binary)
     if (!existsSync(source)) throw new Error(`压缩包里没有 ${spec.binary}`)
 
     const dest = path.join(destRoot, spec.output)
