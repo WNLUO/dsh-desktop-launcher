@@ -141,15 +141,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "签名失败：$($_.Name)" }
           }
 
-      # TODO: 随包 Node 运行时与 tailcat 二进制还没接进来，当前退回系统 node。
       # 按平台分目录再上传，release 清单的键才是 darwin-arm64/...、linux-x64/...，
-      # 更新器靠这个前缀选当前平台的资产。
+      # 更新器靠这个前缀选当前平台的资产。AppImage / deb 的构建目录里混着 linuxdeploy
+      # 工具和一堆解压出来的 .so，只把最终安装包留下，别把中间文件挂到 release。
       - name: 按平台整理发布资产
         run: |
           mkdir -p "stage/${{ matrix.platform }}"
           for dir in ${{ matrix.bundle_dirs }}; do
             cp -R "src-tauri/target/release/bundle/$dir"/. "stage/${{ matrix.platform }}/"
           done
+          find "stage/${{ matrix.platform }}" -type f \
+            ! -name '*.dmg' ! -name '*.deb' ! -name '*.msi' ! -name 'DSH.Launcher*.AppImage' -delete
 
       - uses: actions/upload-artifact@v4
         with:
