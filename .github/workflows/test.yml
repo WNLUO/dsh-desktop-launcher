@@ -1,0 +1,40 @@
+# 文件用途：侧车纯逻辑自检与版本坐标一致性检查。
+# 不装原生依赖、不编译 Tauri、不建网络 socket；挂了就能在几秒内定位骨架自身的问题。
+
+name: 骨架自检
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'src/**'
+      - 'sidecar/**'
+      - 'scripts/**'
+      - 'version.json'
+      - 'src-tauri/tauri.conf.json'
+      - 'src-tauri/Cargo.toml'
+      - '.github/workflows/test.yml'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 侧车逻辑与版本坐标
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.8.1'
+
+      - name: 版本坐标一致
+        run: node scripts/version.mjs --check
+
+      - name: 侧车纯逻辑检查
+        run: node --test sidecar/test/*.test.mjs
+
+      - name: 配置文件可解析
+        run: python3 -c "import json, pathlib, tomllib; [json.loads(p.read_text()) for p in pathlib.Path('.').rglob('*.json')]; tomllib.loads(pathlib.Path('src-tauri/Cargo.toml').read_text())"

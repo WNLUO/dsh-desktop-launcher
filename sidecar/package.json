@@ -1,0 +1,13 @@
+{
+  "name": "dsh-launcher-sidecar",
+  "private": true,
+  "type": "module",
+  "description": "启动器 Node 侧车骨架：绑定 / 配对 / 选路 / 传输 / 本机回环入口 / 总控订阅",
+  "scripts": {
+    "start": "node src/index.js",
+    "check": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.11"
+  }
+}

@@ -1,0 +1,24 @@
+# 文件用途：忽略构建产物、本地凭据与系统杂项，避免把密钥或整包编出来的东西提交进仓。
+
+# Tauri / Rust 构建产物
+target/
+src-tauri/gen/
+src-tauri/target/
+
+# 前端与 Node
+node_modules/
+dist/
+build/
+
+# 本机凭据与签名材料：私钥绝不进仓
+*.pem
+*.key
+.env
+.env.*
+credentials/
+*.local
+
+# 日志与系统杂项
+*.log
+.DS_Store
+Thumbs.db

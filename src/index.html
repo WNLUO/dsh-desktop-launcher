@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- 文件用途：设备管理窗占位页面，只提供列表 / 添加 / 打开 / 删除四个入口；样式刻意从简。 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>设备管理</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>设备管理</h1>
+      <p class="hint">骨架界面：按钮只改内存示例，不解析邀请串、不连侧车。</p>
+
+      <form id="add-form">
+        <label for="invitation">邀请串</label>
+        <input id="invitation" name="invitation" type="text" placeholder="粘贴一次性邀请串" autocomplete="off" />
+        <button type="submit">添加设备</button>
+      </form>
+
+      <h2>设备列表</h2>
+      <ul id="devices"></ul>
+      <p id="status" class="hint"></p>
+    </main>
+    <script src="app.js"></script>
+  </body>
+</html>

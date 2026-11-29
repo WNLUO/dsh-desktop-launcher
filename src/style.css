@@ -1,0 +1,35 @@
+/* 文件用途：设备管理窗的基础排版，只保证占位界面可读，不引入样式框架。 */
+
+body {
+  font: 14px/1.5 system-ui, sans-serif;
+  color: #222;
+  margin: 24px;
+}
+
+.hint {
+  color: #666;
+}
+
+form {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+input {
+  flex: 1;
+  padding: 6px;
+}
+
+ul {
+  padding-left: 20px;
+}
+
+li {
+  margin-bottom: 8px;
+}
+
+li button {
+  margin-left: 8px;
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "设备管理窗只用核心权限；侧车通信走仅本机可见的控制口。",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
