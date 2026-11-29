@@ -146,7 +146,7 @@ test('下载、校验、安装按序进行，成功时不回滚', async () => {
   assert.deepEqual(result, { updated: true, version: '0.2.0' })
   assert.deepEqual(steps, [
     'progress:download',
-    'download:https://example.test/release/linux-x64/app.deb:/fake/updates/app.deb',
+    `download:https://example.test/release/linux-x64/app.deb:${path.join('/fake/updates', 'app.deb')}`,
     'progress:verify',
     'progress:install',
     'install',
