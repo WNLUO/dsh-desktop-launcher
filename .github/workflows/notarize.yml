@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   notarize:
@@ -147,3 +148,14 @@ jobs:
             echo "签名私钥未配置，公证后的清单不带签名" >> "$GITHUB_STEP_SUMMARY"
           fi
           gh release upload "$tag" launcher-manifest.json --clobber
+
+      # 公证把 DMG 换成了新文件，分发平台若还留着公证前的版本，用户下载到的就是
+      # 未签名包、打开会被系统判为已损坏。公证完成后重新触发上传，用同一份公证版覆盖。
+      - name: 公证后重新同步分发平台
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          gh workflow run upload-platform.yml -R "$GITHUB_REPOSITORY" -f version="$VERSION"
+          echo "已触发分发平台重新同步公证版安装包" >> "$GITHUB_STEP_SUMMARY"
