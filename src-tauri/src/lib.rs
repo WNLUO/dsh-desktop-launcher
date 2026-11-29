@@ -5,7 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::env;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -203,7 +203,7 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut output = Vec::new();
     let mut rest = input;
     loop {
-        let end = find_bytes(rest, b"\r\n").ok_or("侧车分块响应格式错误")?;
+        let end = find_bytes(rest, b"\r\n").ok_or_else(|| "侧车分块响应格式错误".to_string())?;
         let text = std::str::from_utf8(&rest[..end])
             .map_err(|_| "侧车分块长度不是 ASCII")?;
         let size_text = text.split(';').next().unwrap_or("").trim();
@@ -252,7 +252,7 @@ fn post_control(address: SocketAddr, token: &str, route: &str, body: &str) -> Re
         .read_to_end(&mut raw)
         .map_err(|error| format!("读侧车控制口失败：{error}"))?;
 
-    let split = find_bytes(&raw, b"\r\n\r\n").ok_or("侧车响应缺少 HTTP 头")?;
+    let split = find_bytes(&raw, b"\r\n\r\n").ok_or_else(|| "侧车响应缺少 HTTP 头".to_string())?;
     let headers = String::from_utf8_lossy(&raw[..split]);
     let chunked = headers.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
@@ -269,7 +269,7 @@ fn post_control(address: SocketAddr, token: &str, route: &str, body: &str) -> Re
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
-        .ok_or("侧车响应状态码无效")?;
+        .ok_or_else(|| "侧车响应状态码无效".to_string())?;
     if !(200..300).contains(&status) {
         return Err(format!("侧车控制口错误：{}", control_error(&body_text)));
     }
@@ -282,7 +282,7 @@ fn json_body(body: &str) -> Result<serde_json::Value, String> {
 
 /// 只取 instanceId / name / status，其余字段（尤其凭据）不进 IPC。
 fn device_view(value: &serde_json::Value) -> Result<DeviceView, String> {
-    let object = value.as_object().ok_or("设备数据格式错误")?;
+    let object = value.as_object().ok_or_else(|| "设备数据格式错误".to_string())?;
     let field = |key: &str| -> String {
         object
             .get(key)
@@ -324,7 +324,7 @@ fn list_devices(app: AppHandle) -> Result<Vec<DeviceView>, String> {
     let devices = value
         .get("devices")
         .and_then(|devices| devices.as_array())
-        .ok_or("设备列表格式错误")?;
+        .ok_or_else(|| "设备列表格式错误".to_string())?;
     devices.iter().map(device_view).collect()
 }
 
@@ -335,7 +335,7 @@ fn add_device(app: AppHandle, invitation: String) -> Result<DeviceView, String> 
     let payload = serde_json::json!({ "invitation": invitation }).to_string();
     let response = post_control(address, &token, "device.add", &payload)?;
     let value = json_body(&response)?;
-    let device = value.get("device").ok_or("添加设备响应缺少 device")?;
+    let device = value.get("device").ok_or_else(|| "添加设备响应缺少 device".to_string())?;
     device_view(device)
 }
 
@@ -349,7 +349,7 @@ async fn open_device(app: AppHandle, instance_id: String) -> Result<(), String> 
     let raw_url = value
         .get("url")
         .and_then(|url| url.as_str())
-        .ok_or("侧车未回传窗口地址")?;
+        .ok_or_else(|| "侧车未回传窗口地址".to_string())?;
     let parsed = tauri::Url::parse(raw_url).map_err(|_| "窗口地址不是合法 URL".to_string())?;
     if parsed.scheme() != "http" || parsed.host_str() != Some("127.0.0.1") {
         return Err("窗口地址不是本机回环地址".into());
@@ -379,7 +379,8 @@ async fn open_device(app: AppHandle, instance_id: String) -> Result<(), String> 
     });
     receiver
         .recv_timeout(CONTROL_REQUEST_TIMEOUT)
-        .map_err(|_| "创建设备窗口超时".to_string())??
+        .map_err(|_| "创建设备窗口超时".to_string())??;
+    Ok(())
 }
 
 /// 撤销绑定并关掉对应窗口。
