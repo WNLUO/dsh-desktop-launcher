@@ -63,7 +63,9 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             v="${{ inputs.version }}"
           else
-            v="${GITHUB_REF_NAME#launcher-v}"
+            # workflow_run 的 GITHUB_REF_NAME 是默认分支（main），tag 在 head_branch 上。
+            v="${{ github.event.workflow_run.head_branch }}"
+            v="${v#launcher-v}"
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
