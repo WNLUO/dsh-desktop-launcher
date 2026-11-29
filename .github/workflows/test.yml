@@ -30,11 +30,21 @@ jobs:
         with:
           node-version: '26.8.1'
 
+      # 侧车协议走共享包，共享包还没发到 npm；CI 里把它检出到工作区旁边并指过去，
+      # 让自检跑的是真实协议，而不是「本机有路径、CI 没有」的假绿。
+      - name: 检出共享连接引擎
+        uses: actions/checkout@v4
+        with:
+          repository: WNLUO/dsh-remote-engine
+          path: ../engine
+
       - name: 版本坐标一致
         run: node scripts/version.mjs --check
 
       - name: 侧车纯逻辑检查
         run: node --test sidecar/test/*.test.mjs
+        env:
+          DSH_REMOTE_ENGINE: ../engine/packages/remote-engine/index.cjs
 
       - name: 配置文件可解析
         run: python3 -c "import json, pathlib, tomllib; [json.loads(p.read_text()) for p in pathlib.Path('.').rglob('*.json')]; tomllib.loads(pathlib.Path('src-tauri/Cargo.toml').read_text())"

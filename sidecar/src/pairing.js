@@ -9,9 +9,18 @@
  */
 
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { dirname, resolve } from 'node:path'
 
 const nodeRequire = createRequire(import.meta.url)
-const DEV_ENGINE_PATH = '/Volumes/移动硬盘/code/项目/DSH-mobile/dsh-mobile-plugin/packages/remote-engine/index.cjs'
+// 开发期回退顺序：环境变量 > 已安装包 > 与启动器平级的插件仓共享包。不写死任何本机绝对路径。
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const DEV_ENGINE_CANDIDATES = [
+  process.env.DSH_REMOTE_ENGINE,
+  resolve(REPO_ROOT, '../engine/index.cjs'),
+  resolve(REPO_ROOT, '../DSH-mobile/dsh-mobile-plugin/packages/remote-engine/index.cjs'),
+  resolve(REPO_ROOT, '../dsh-mobile-plugin/packages/remote-engine/index.cjs'),
+].filter(Boolean)
 
 let engineLoaded = false
 let engineCache = null
@@ -26,10 +35,16 @@ export function getRemoteEngine() {
   try {
     engineCache = nodeRequire('dsh-remote-engine')
   } catch {
-    try {
-      engineCache = nodeRequire(DEV_ENGINE_PATH)
-    } catch {
-      engineCache = null
+    engineCache = null
+  }
+  if (!engineCache) {
+    for (const candidate of DEV_ENGINE_CANDIDATES) {
+      try {
+        engineCache = nodeRequire(candidate)
+        break
+      } catch {
+        // 换下一个候选；全取不到就留给调用方明确报错。
+      }
     }
   }
   return engineCache
