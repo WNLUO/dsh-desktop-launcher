@@ -134,7 +134,7 @@ jobs:
           for dmg in src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg; do
             [ -e "$dmg" ] || continue
             gh release upload "$tag" "$dmg" --clobber
-            cp "$dmg" release-assets/$(basename "$dmg")
+            cp "$dmg" "release-assets/$(basename "$dmg")"
           done
           gh release download "$tag" --pattern 'launcher-manifest.json' --dir . --clobber
           for dmg in release-assets/*.dmg; do
