@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: WNLUO/dsh-remote-engine
-          path: ../engine
+          path: .engine
 
       - name: 版本坐标一致
         run: node scripts/version.mjs --check
@@ -44,7 +44,7 @@ jobs:
       - name: 侧车纯逻辑检查
         run: node --test sidecar/test/*.test.mjs
         env:
-          DSH_REMOTE_ENGINE: ../engine/packages/remote-engine/index.cjs
+          DSH_REMOTE_ENGINE: .engine/index.cjs
 
       - name: 配置文件可解析
         run: python3 -c "import json, pathlib, tomllib; [json.loads(p.read_text()) for p in pathlib.Path('.').rglob('*.json')]; tomllib.loads(pathlib.Path('src-tauri/Cargo.toml').read_text())"

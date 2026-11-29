@@ -17,7 +17,7 @@ const nodeRequire = createRequire(import.meta.url)
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 const DEV_ENGINE_CANDIDATES = [
   process.env.DSH_REMOTE_ENGINE,
-  resolve(REPO_ROOT, '../engine/index.cjs'),
+  resolve(REPO_ROOT, '.engine/index.cjs'),
   resolve(REPO_ROOT, '../DSH-mobile/dsh-mobile-plugin/packages/remote-engine/index.cjs'),
   resolve(REPO_ROOT, '../dsh-mobile-plugin/packages/remote-engine/index.cjs'),
 ].filter(Boolean)
