@@ -11,11 +11,63 @@ body {
   gap: 8px;
   align-items: center;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  margin-bottom: 8px;
 }
 
 .update-bar [hidden] {
   display: none;
+}
+
+.stages {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.stages li {
+  margin-bottom: 2px;
+}
+
+.stages li[data-state='pending'] {
+  color: #aaa;
+}
+
+.stages li[data-state='active'] {
+  color: #222;
+  font-weight: 600;
+}
+
+.stages li[data-state='done'] {
+  color: #666;
+}
+
+.stages li[data-state='done']::before {
+  content: '✓ ';
+}
+
+.stages li[data-state='failed'] {
+  color: #b00020;
+}
+
+.stages li[data-state='failed']::before {
+  content: '✗ ';
+}
+
+.update-version {
+  font-weight: 600;
+  margin: 8px 0 4px;
+}
+
+.update-notes {
+  max-height: 160px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  padding: 8px;
+  border: 1px solid #ddd;
+  margin: 0 0 8px;
+}
+
+.last-update {
+  margin: 8px 0;
 }
 
 .hint {

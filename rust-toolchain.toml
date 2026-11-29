@@ -1,0 +1,5 @@
+# 文件用途：固定 Rust 工具链通道。工作流里 dtolnay/rust-toolchain@stable 与本文件保持一致，
+# 本地直接 cargo 构建也走同一份通道，避免不同机器拿到不同版本。
+[toolchain]
+channel = "stable"
+profile = "minimal"

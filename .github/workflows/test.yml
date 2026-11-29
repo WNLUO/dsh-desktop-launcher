@@ -1,19 +1,24 @@
-# 文件用途：侧车纯逻辑自检与版本坐标一致性检查。
-# 不装原生依赖、不编译 Tauri、不建网络 socket；挂了就能在几秒内定位骨架自身的问题。
+# 文件用途：侧车纯逻辑自检、版本坐标一致性与 Rust 编译检查。
+# Node 自检不装原生依赖、不编译、不建真实网络连接；Rust 侧在 ubuntu 腿用 cargo check --locked
+# 挡住锁文件与源码对不上的编译错误。Windows 腿不检出共享引擎，只跑不依赖它的测试。
 
 name: 骨架自检
 
 on:
   push:
     branches: ['**']
+    tags: ['launcher-v*']
     paths:
       - 'src/**'
       - 'sidecar/**'
       - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'vite.config.mjs'
       - 'version.json'
-      - 'src-tauri/tauri.conf.json'
-      - 'src-tauri/Cargo.toml'
-      - '.github/workflows/test.yml'
+      - 'src-tauri/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/**'
   pull_request:
   workflow_dispatch:
 
@@ -24,11 +29,13 @@ jobs:
   check:
     name: 侧车逻辑与版本坐标
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.8.1'
+      - uses: dtolnay/rust-toolchain@stable
 
       # 侧车协议走共享包，共享包还没发到 npm；CI 里把它检出到工作区旁边并指过去，
       # 让自检跑的是真实协议，而不是「本机有路径、CI 没有」的假绿。
@@ -54,3 +61,48 @@ jobs:
 
       - name: 配置文件可解析
         run: python3 -c "import json, pathlib, tomllib; [json.loads(p.read_text()) for p in pathlib.Path('.').rglob('*.json')]; tomllib.loads(pathlib.Path('src-tauri/Cargo.toml').read_text())"
+
+      # Tauri 2 要 WebKitGTK 4.1；Ubuntu 22.04 的源里就有，也是最低 glibc 基准。
+      - name: 装 Linux 编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: cargo-check
+          cache-on-failure: true
+
+      # 锁文件必须能直接对上：本地改了 Cargo.toml 却没更新 Cargo.lock 在这里就红。
+      - name: Rust 编译检查
+        working-directory: src-tauri
+        run: cargo check --locked
+
+  windows-node-tests:
+    name: 侧车逻辑（Windows 无引擎）
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.8.1'
+
+      # 这一腿不检出共享引擎，只跑 Windows 上能稳过的测试文件：
+      # - control-server / directory-subscription / local-gateway / pairing / transport 需要引擎，
+      #   已在 ubuntu 腿覆盖，这里不重复、也不会因缺引擎变红；
+      # - binding-store 断言凭据文件 0600、bundle-node 用 tar 和可执行位，都是 POSIX 语义，
+      #   在 Windows 上没有意义，同样留给 ubuntu 腿。
+      - name: 侧车与脚本自检
+        run: |
+          node --test \
+            sidecar/test/config.test.mjs \
+            sidecar/test/router.test.mjs \
+            sidecar/test/update-signature.test.mjs \
+            sidecar/test/updater.test.mjs \
+            scripts/manifest.test.mjs \
+            scripts/sign.test.mjs

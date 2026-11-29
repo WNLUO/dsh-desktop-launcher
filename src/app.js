@@ -1,6 +1,7 @@
 /**
  * 文件用途：设备管理窗与更新入口。所有设备操作走 Tauri IPC 到侧车控制口，界面不持有凭据；
- * 没有 Tauri 桥时明确降级，不拿示例数据假装成功。窗口由主程序按设备独立创建。
+ * 浏览器开发时先装 dev/mock-tauri.js 的假 IPC（仅 DEV 构建，生产构建里整段被消除）。
+ * 窗口由主程序按设备独立创建。
  */
 
 const listElement = document.querySelector('#devices')
@@ -11,22 +12,30 @@ const versionElement = document.querySelector('#app-version')
 const checkUpdateButton = document.querySelector('#check-update')
 const installUpdateButton = document.querySelector('#install-update')
 const updateStatusElement = document.querySelector('#update-status')
+const updateStagesElement = document.querySelector('#update-stages')
+const updateDetailElement = document.querySelector('#update-detail')
+const updateVersionElement = document.querySelector('#update-version')
+const updateNotesElement = document.querySelector('#update-notes')
+const lastUpdateElement = document.querySelector('#last-update')
 
-// Tauri 2 默认只挂 __TAURI_INTERNALS__；显式开了 withGlobalTauri 时才有 __TAURI__。
-const invoke = (() => {
-  if (typeof window.__TAURI__?.invoke === 'function') {
-    return window.__TAURI__.invoke.bind(window.__TAURI__)
-  }
-  if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
-    return window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__)
-  }
-  return null
-})()
+const STAGE_ORDER = ['check', 'found', 'download', 'verify', 'prepare']
+const STAGE_LABELS = {
+  check: '检查更新',
+  found: '发现新版本',
+  download: '正在下载更新包',
+  verify: '校验更新包',
+  prepare: '准备安装（即将退出并重启）',
+}
+const stageElements = new Map(
+  STAGE_ORDER.map((stage) => [stage, document.querySelector(`#update-stages [data-stage="${stage}"]`)]),
+)
 
+let invoke = null
 let devices = []
 let busy = false
 let updateInfo = null
 let updateBusy = false
+let lastUpdateShown = false
 
 function setStatus(text) {
   statusElement.textContent = text
@@ -42,6 +51,17 @@ function errorMessage(error) {
   return String(error)
 }
 
+// Tauri 2 默认只挂 __TAURI_INTERNALS__；显式开了 withGlobalTauri 时才有 __TAURI__。
+function resolveInvoke() {
+  if (typeof window.__TAURI__?.invoke === 'function') {
+    return window.__TAURI__.invoke.bind(window.__TAURI__)
+  }
+  if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
+    return window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__)
+  }
+  return null
+}
+
 async function call(command, args = {}) {
   if (!invoke) throw new Error('Tauri IPC 不可用，请在启动器里打开设备管理窗')
   return invoke(command, args)
@@ -53,6 +73,30 @@ function button(label, onClick) {
   element.textContent = label
   element.addEventListener('click', () => { void onClick() })
   return element
+}
+
+function setStage(stage, state) {
+  const element = stageElements.get(stage)
+  if (element) element.dataset.state = state
+}
+
+function resetStages() {
+  for (const element of stageElements.values()) element.dataset.state = 'pending'
+  updateStagesElement.hidden = false
+}
+
+function clearUpdateDetail() {
+  updateDetailElement.hidden = true
+  updateVersionElement.textContent = ''
+  updateNotesElement.textContent = ''
+}
+
+function showUpdateDetail(info) {
+  updateVersionElement.textContent = `当前版本 ${info.currentVersion} → 新版本 ${info.manifestVersion}`
+  // 更新说明是纯文本，用 textContent 渲染，避免把远端清单里的内容当 HTML。
+  const notes = typeof info.notes === 'string' ? info.notes.trim() : ''
+  updateNotesElement.textContent = notes || '本次更新未提供说明'
+  updateDetailElement.hidden = false
 }
 
 function render() {
@@ -128,23 +172,66 @@ async function loadVersion() {
   }
 }
 
+// 上次更新结果由 take_update_status 一次性取走，页面加载时展示一次，之后不再重复弹。
+async function showLastUpdateResult() {
+  if (lastUpdateShown) return
+  lastUpdateShown = true
+  try {
+    const result = await call('take_update_status')
+    const text = describeUpdateStatus(result)
+    if (text) {
+      lastUpdateElement.textContent = text
+      lastUpdateElement.hidden = false
+    }
+  } catch {
+    // 读不到上次结果不影响设备与更新主流程。
+  }
+}
+
+function describeUpdateStatus(result) {
+  if (!result || typeof result !== 'object') return ''
+  const version = typeof result.version === 'string' ? result.version : ''
+  const message = typeof result.message === 'string' ? result.message.trim() : ''
+  switch (result.status) {
+    case 'installed':
+      return `上次更新结果：已更新到 ${version || '新版本'}`
+    case 'failed':
+      return `上次更新结果：更新失败：${message || '原因未知'}，旧版仍可继续使用`
+    case 'rolled-back':
+      return `上次更新结果：已回滚到 ${version || '原版本'}${message ? `（${message}）` : ''}，旧版仍可继续使用`
+    default:
+      return `上次更新结果：${result.status}${version ? ` ${version}` : ''}`
+  }
+}
+
 async function checkUpdates() {
   if (updateBusy) return
   updateBusy = true
   checkUpdateButton.disabled = true
   installUpdateButton.hidden = true
+  clearUpdateDetail()
+  resetStages()
+  setStage('check', 'active')
   setUpdateStatus('正在检查更新…')
   try {
     updateInfo = await call('check_update')
+    setStage('check', 'done')
     if (updateInfo.available) {
+      setStage('found', 'active')
       setUpdateStatus(`发现新版本 ${updateInfo.manifestVersion}`)
+      showUpdateDetail(updateInfo)
+      // 有更新就直接下载安装，用户可以点同一个按钮重试失败的情况。
       installUpdateButton.hidden = false
-    } else {
-      setUpdateStatus('已是最新版本')
+      updateBusy = false
+      checkUpdateButton.disabled = false
+      await installUpdate()
+      return
     }
+    setUpdateStatus('已是最新版本')
   } catch (error) {
     updateInfo = null
-    setUpdateStatus(`检查更新失败：${errorMessage(error)}`)
+    setStage('check', 'failed')
+    setUpdateStatus(`失败阶段：${STAGE_LABELS.check}：${errorMessage(error)}`)
   } finally {
     updateBusy = false
     checkUpdateButton.disabled = false
@@ -156,12 +243,21 @@ async function installUpdate() {
   updateBusy = true
   checkUpdateButton.disabled = true
   installUpdateButton.disabled = true
-  setUpdateStatus('正在下载并安装…')
+  setStage('found', 'done')
+  setStage('download', 'active')
+  setUpdateStatus(`正在下载更新包（${updateInfo.manifestVersion}）…`)
   try {
-    setUpdateStatus(await call('install_update', { version: updateInfo.manifestVersion }))
+    // 下载、校验、召唤安装器都在这一条命令里；成功返回时进程通常已经准备退出。
+    const message = await call('install_update', { version: updateInfo.manifestVersion })
+    setStage('download', 'done')
+    setStage('verify', 'done')
+    setStage('prepare', 'active')
+    const text = typeof message === 'string' ? message.trim() : ''
+    setUpdateStatus(text || '更新包已下载并校验，准备安装（即将退出并重启）')
     installUpdateButton.hidden = true
   } catch (error) {
-    setUpdateStatus(`安装失败：${errorMessage(error)}`)
+    setStage('download', 'failed')
+    setUpdateStatus(`失败阶段：正在下载更新包或校验更新包：${errorMessage(error)}，旧版仍可继续使用`)
   } finally {
     updateBusy = false
     checkUpdateButton.disabled = false
@@ -185,7 +281,7 @@ form.addEventListener('submit', (event) => {
 checkUpdateButton.addEventListener('click', () => { void checkUpdates() })
 installUpdateButton.addEventListener('click', () => { void installUpdate() })
 
-if (!invoke) {
+function disableForNoBridge() {
   form.querySelector('button[type="submit"]').disabled = true
   invitationInput.disabled = true
   checkUpdateButton.disabled = true
@@ -193,11 +289,25 @@ if (!invoke) {
   setUpdateStatus('更新检查不可用')
   setStatus('当前不在 Tauri 启动器中，设备接口不可用；请从启动器打开本界面。')
 }
-render()
-if (invoke) {
-  void (async () => {
-    await loadVersion()
-    await refresh()
-    await checkUpdates()
-  })()
+
+async function bootstrap() {
+  invoke = resolveInvoke()
+  if (!invoke && import.meta.env.DEV) {
+    // 纯浏览器开发用假 IPC；数据只在内存与 sessionStorage 里，生产构建不包含这段代码。
+    const mock = await import('./dev/mock-tauri.js')
+    mock.installMockTauri()
+    invoke = resolveInvoke()
+  }
+  if (!invoke) {
+    disableForNoBridge()
+    render()
+    return
+  }
+  render()
+  await loadVersion()
+  await showLastUpdateResult()
+  await refresh()
+  await checkUpdates()
 }
+
+void bootstrap()

@@ -4,6 +4,8 @@
  * 绑定关系长期留着，每次访问仍然限时、自动续。总控地址和令牌、实例历史密钥只来自
  * 配对加密回包，只写本机凭据区，不进日志和诊断附件。本轮不落盘、不加密。
  * 2026-11-29：填入可用实现；绑定表与凭据区分开落盘，凭据文件 0600。
+ * 2026-11-29：绑定表加 id / deviceId / connectionInfo（deviceId 是远端授权记录里的身份，
+ * 开流、撤销、诊断都要它）；一次性 ticket 过期即无用，不再落盘；旧绑定缺这些字段照常读。
  */
 
 import { mkdir, readFile, rename, unlink, writeFile, chmod } from 'node:fs/promises'
@@ -93,9 +95,11 @@ export class BindingStore {
 
   /**
    * 只接受配对加密回包里解出的字段；邀请串本身不含长期凭据，不能从这里写。
-   * credential/deviceKey/keyId 也要落盘：后续开流握手要用，光有 ticket 不够。
-   * @param {{instanceId: string, name: string, ticket?: string, routes: unknown[],
-   *          credential?: string, deviceKey?: string, keyId?: string,
+   * credential/deviceKey/keyId 也要落盘：后续开流握手要用；deviceId 是远端授权记录里的身份，
+   * 同样必须留着。一次性 ticket 过期即无用，这里明确不存。
+   * @param {{instanceId: string, name: string, id?: string, deviceId?: string,
+   *          routes: unknown[], credential?: string, deviceKey?: string, keyId?: string,
+   *          connectionInfo?: object,
    *          directory?: {baseUrl: string, token: string, historyKey: string}}} binding
    */
   async upsertFromPairing(binding) {
@@ -110,8 +114,17 @@ export class BindingStore {
     const previous = at >= 0 ? rows[at] : null
     const row = {
       instanceId,
+      // 本机绑定号：第一次配对生成后就固定，重配不换，供 CLI / 面板稳定引用。
+      id: String(binding.id ?? previous?.id ?? randomBytes(8).toString('hex')),
       name: String(binding.name ?? previous?.name ?? instanceId),
+      // 旧绑定没有 deviceId 就不硬造：读回是 undefined，调用方按「缺身份」处理。
+      ...(typeof binding.deviceId === 'string' && binding.deviceId
+        ? { deviceId: binding.deviceId }
+        : previous?.deviceId ? { deviceId: previous.deviceId } : {}),
       routes,
+      ...(binding.connectionInfo && typeof binding.connectionInfo === 'object'
+        ? { connectionInfo: binding.connectionInfo }
+        : previous?.connectionInfo ? { connectionInfo: previous.connectionInfo } : {}),
       createdAt: previous?.createdAt ?? now,
       updatedAt: now,
     }
@@ -121,8 +134,6 @@ export class BindingStore {
 
     const credentials = {}
     const old = await this._credentials(instanceId)
-    if (typeof binding.ticket === 'string' && binding.ticket) credentials.ticket = binding.ticket
-    else if (old?.ticket) credentials.ticket = old.ticket
     // 开流握手的设备凭据，缺一不可；沿用旧值时不覆盖，避免重配失败把能用的凭据清掉。
     for (const field of ['credential', 'deviceKey', 'keyId']) {
       if (typeof binding[field] === 'string' && binding[field]) credentials[field] = binding[field]

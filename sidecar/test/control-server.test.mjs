@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
 import crypto from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startSidecar } from '../src/index.js'
@@ -399,13 +399,13 @@ test('update.check 用请求带的当前版本判新旧，回传两侧版本', a
     const newer = await post(port, 'update.check', { currentVersion: '0.1.0' })
     assert.equal(newer.status, 200)
     assert.deepEqual(newer.body, {
-      currentVersion: '0.1.0', manifestVersion: '0.2.0', available: true,
+      currentVersion: '0.1.0', manifestVersion: '0.2.0', available: true, notes: '', appName: '',
     })
 
     const older = await post(port, 'update.check', { currentVersion: '0.3.0' })
     assert.equal(older.status, 200)
     assert.deepEqual(older.body, {
-      currentVersion: '0.3.0', manifestVersion: '0.2.0', available: false,
+      currentVersion: '0.3.0', manifestVersion: '0.2.0', available: false, notes: '', appName: '',
     })
   }, { updates })
 })
@@ -465,6 +465,8 @@ test('验签失败不回传路径也不进入安装步骤', async () => {
     const installed = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
     assert.equal(installed.status, 400)
     assert.equal(installed.body.error, 'update_install_failed')
+    assert.equal(installed.body.stage, 'verify')
+    assert.match(installed.body.message, /签名/)
     assert.deepEqual(calls.installed, [])
     assert.ok(!calls.progress.includes('install'))
   }, { updates })
@@ -495,4 +497,204 @@ test('同一时刻只允许一个安装，前一个完成后可以继续安装',
     const third = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
     assert.equal(third.status, 200)
   }, { updates })
+})
+
+test('status 回报告侧车端口、绑定数、网关数与订阅数', async () => {
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port }) => {
+      const empty = await post(port, 'status', {})
+      assert.equal(empty.status, 200)
+      assert.equal(empty.body.ok, true)
+      assert.equal(empty.body.sidecar.port, port)
+      assert.equal(empty.body.sidecar.engine, 'shared')
+      assert.equal(typeof empty.body.sidecar.pid, 'number')
+      assert.ok(empty.body.sidecar.startedAt > 0)
+      assert.equal(empty.body.bindings, 0)
+      assert.equal(empty.body.gateways, 0)
+      assert.equal(empty.body.subscriptions, 0)
+
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      assert.equal((await post(port, 'device.open', { instanceId: invite.instanceId })).status, 200)
+      const running = await post(port, 'status', {})
+      assert.equal(running.body.bindings, 1)
+      assert.equal(running.body.gateways, 1)
+      assert.equal(running.body.subscriptions, 1)
+    })
+  })
+})
+
+test('diag 回设备、线路与总控状态；probe=true 时逐条回错误码', async () => {
+  const routes = [
+    { url: 'http://127.0.0.1:1/dead-lan', channel: 'lan' },
+    { url: `http://127.0.0.1:1${TUNNEL_PATH}`, channel: 'tunnel' },
+  ]
+  const failures = { 'http://127.0.0.1:1/dead-lan': 'REMOTE_TIMEOUT' }
+  const probeRemote = async (_binding, route) => {
+    if (failures[route.url]) throw Object.assign(new Error('dead'), { code: failures[route.url] })
+    return 12
+  }
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port, directory }) => {
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+
+      const idle = await post(port, 'diag', { instanceId: invite.instanceId })
+      assert.equal(idle.status, 200)
+      assert.equal(idle.body.ok, true)
+      assert.equal(idle.body.device.instanceId, invite.instanceId)
+      assert.equal(idle.body.device.status, 'ready')
+      assert.deepEqual(idle.body.device.routes.map((route) => route.channel), ['lan', 'tunnel'])
+      assert.deepEqual(idle.body.directory, { reachable: false, online: null, addresses: 0 })
+      assert.equal('connections' in idle.body, false)
+
+      // 打开窗口才会建立总控订阅；订阅先收到一份快照，diag 才看得到可达。
+      assert.equal((await post(port, 'device.open', { instanceId: invite.instanceId })).status, 200)
+      directory.emit({
+        online: true,
+        addresses: [{ kind: 'relay', url: 'https://relay.example' }],
+        routes: [],
+      })
+      const probed = await post(port, 'diag', { instanceId: invite.instanceId, probe: true })
+      assert.equal(probed.status, 200)
+      assert.deepEqual(probed.body.directory, { reachable: true, online: true, addresses: 1 })
+      assert.deepEqual(probed.body.connections, [
+        { channel: 'lan', url: 'http://127.0.0.1:1/dead-lan', ok: false, latencyMs: null, errorCode: 'REMOTE_TIMEOUT' },
+        { channel: 'tunnel', url: `http://127.0.0.1:1${TUNNEL_PATH}`, ok: true, latencyMs: 12, errorCode: null },
+      ])
+
+      assert.equal((await post(port, 'diag', {})).body.error, 'invalid_instance')
+      assert.equal((await post(port, 'diag', { instanceId: 'inst-nope' })).body.error, 'device_not_found')
+    }, { probeRemote })
+  }, { routes })
+})
+
+test('device.open 每条线路都试过，全失败时保留引擎错误码并把逐条证据放进 details', async () => {
+  const routes = [
+    { url: 'http://127.0.0.1:2/lan', channel: 'lan' },
+    { url: 'http://127.0.0.1:2/ipv6', channel: 'ipv6' },
+    { url: 'http://127.0.0.1:2/relay', channel: 'relay' },
+  ]
+  const codes = {
+    'http://127.0.0.1:2/lan': 'REMOTE_TIMEOUT',
+    'http://127.0.0.1:2/ipv6': 'REMOTE_CONNECT',
+    'http://127.0.0.1:2/relay': 'REMOTE_AUTH',
+  }
+  const attempted = []
+  const probeRemote = async (_binding, route) => {
+    attempted.push(route.url)
+    throw Object.assign(new Error('dead'), { code: codes[route.url] })
+  }
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port }) => {
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      const opened = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(opened.status, 400)
+      assert.equal(opened.body.error, 'REMOTE_AUTH')
+      assert.ok(opened.body.message.length > 0)
+      assert.ok(!/REMOTE_AUTH/.test(opened.body.message))
+      assert.deepEqual(opened.body.details.map((item) => [item.channel, item.code]), [
+        ['lan', 'REMOTE_TIMEOUT'],
+        ['ipv6', 'REMOTE_CONNECT'],
+        ['relay', 'REMOTE_AUTH'],
+      ])
+      for (const item of opened.body.details) assert.equal(item.ok, false)
+      assert.deepEqual(attempted.sort(), routes.map((route) => route.url).sort())
+      assert.equal(listGateways().length, 0)
+      const wire = JSON.stringify(opened.body)
+      assert.ok(!wire.includes('history-key'))
+      assert.ok(!wire.includes('dir-token'))
+    }, { probeRemote })
+  }, { routes })
+})
+
+test('device.open 幂等：网关没过期就复用，不重建网关也不重关旧会话', async () => {
+  let opens = 0
+  const gatewayModule = {
+    openGateway(options) {
+      opens += 1
+      return {
+        async start() { return { url: 'http://127.0.0.1:9/__dsh_remote_open?ticket=first', expiresAt: options.expiresAt } },
+        openLink() { return { url: 'http://127.0.0.1:9/__dsh_remote_open?ticket=second', expiresAt: options.expiresAt } },
+        async close() {},
+      }
+    },
+    async closeGateway() { return true },
+    async revokeGatewaysForSession() { return 0 },
+    async listGateways() { return opens ? [{ instanceId: 'x' }] : [] },
+    async closeAllGateways() {},
+  }
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port }) => {
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      const first = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(first.status, 200)
+      assert.match(first.body.url, /ticket=first$/)
+      const second = await post(port, 'device.open', { instanceId: invite.instanceId })
+      assert.equal(second.status, 200)
+      assert.match(second.body.url, /ticket=second$/)
+      assert.equal(opens, 1)
+    }, { gateway: gatewayModule })
+  })
+})
+
+test('update.check 透传清单的 notes 与 appName', async () => {
+  const manifest = { ...fakeManifest('0.2.0'), notes: '修复线路选路', appName: 'DSH Launcher' }
+  const { updates } = fakeUpdateDeps({ manifest })
+  await withSidecar(async ({ port }) => {
+    const checked = await post(port, 'update.check', { currentVersion: '0.1.0' })
+    assert.equal(checked.status, 200)
+    assert.equal(checked.body.notes, '修复线路选路')
+    assert.equal(checked.body.appName, 'DSH Launcher')
+  }, { updates })
+})
+
+test('update.install 把 preferredExtension 与清单 assetBaseUrl 交给下载，并在结束后清该版本临时目录', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-launcher-update-'))
+  const manifest = { ...fakeManifest('0.2.0'), assetBaseUrl: 'https://cdn.example/release' }
+  let captured = null
+  const { updates } = fakeUpdateDeps({
+    manifest,
+    updates: {
+      downloadDirFor: () => dir,
+      performUpdate: async (options) => {
+        captured = options
+        await options.install({ file: '/fake/updates/app-0.2.0.AppImage' })
+        return { updated: true, version: options.manifest.version }
+      },
+    },
+  })
+  try {
+    await withSidecar(async ({ port }) => {
+      const installed = await post(port, 'update.install', {
+        version: '0.2.0', currentVersion: '0.1.0', preferredExtension: 'AppImage',
+      })
+      assert.equal(installed.status, 200)
+      assert.equal(captured.preferredExtension, 'AppImage')
+      assert.equal(captured.assetBaseUrl, 'https://cdn.example/release')
+      assert.equal(captured.downloadDir, dir)
+      await assert.rejects(() => stat(dir), { code: 'ENOENT' })
+    }, { updates })
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('device.close 只关网关与会话，绑定保留，之后还能再打开', async () => {
+  await withPairHost(async (invite) => {
+    await withSidecar(async ({ port }) => {
+      assert.equal((await post(port, 'device.add', { invitation: inviteText(invite) })).status, 200)
+      assert.equal((await post(port, 'device.open', { instanceId: invite.instanceId })).status, 200)
+      assert.equal(listGateways().length, 1)
+
+      const closed = await post(port, 'device.close', { instanceId: invite.instanceId })
+      assert.deepEqual(closed.body, { ok: true })
+      assert.equal(listGateways().length, 0)
+      const listed = await post(port, 'device.list', {})
+      assert.equal(listed.body.devices.length, 1)
+      assert.equal(listed.body.devices[0].windowUrl, '')
+
+      assert.equal((await post(port, 'device.open', { instanceId: invite.instanceId })).status, 200)
+      assert.equal(listGateways().length, 1)
+      assert.equal((await post(port, 'device.close', {})).body.error, 'device_not_found')
+    })
+  })
 })

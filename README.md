@@ -30,20 +30,47 @@
 | 位置 | 状态 |
 | --- | --- |
 | `src-tauri/` | Tauri 主程序、设备 IPC、侧车进程管理、一机一窗口 |
-| `src/` | 设备管理窗，真连侧车控制口 |
+| `src/` | 设备管理窗（Vite 前端），真连侧车控制口 |
 | `sidecar/` | 绑定、配对、选路、传输、本机回环入口、总控订阅；控制口只绑回环 |
 | `scripts/` | 版本坐标同步、清单生成与公证回写、清单签名 |
 | `.github/workflows/` | 五平台构建、自检、release、公证、分发平台上传 |
 
 图标用官网 logo 裁切生成。下面几项要外部凭据才真正生效，凭据不齐时按未签名/未公证轨先发，不挡用户下载。
 
+## 无界面调试（CLI）
+
+不开桌面壳也能在终端里起侧车、添加和打开设备、看状态与线路、诊断、检查更新、看日志：
+
+```bash
+node scripts/launcher-cli.mjs sidecar start --port 47821
+node scripts/launcher-cli.mjs status
+node scripts/launcher-cli.mjs device add -
+node scripts/launcher-cli.mjs device open <instanceId>
+```
+
+默认输出一行 JSON，加 `--human` 出人读文本；stdout 只放结果，进度和错误走 stderr。命令、退出码和「添加 → 打开 → 诊断 → 看线路」排查流程见 [docs/cli.md](docs/cli.md)。
+
+## 开发：网页热更新
+
+界面就是普通网页（`src/`，Vite）。开发时直接开浏览器，改完立刻生效，不用编译桌面壳、也不用开 Tauri：
+
+```bash
+npm install
+npm run dev        # http://127.0.0.1:5173，浏览器里带 mock 数据可直接操作
+```
+
+没有 Tauri IPC 时页面会加载 `src/dev/` 的 mock 数据并标出「浏览器 mock 模式」；生产构建把 mock 整段删掉。要连真侧车就用 `npx @tauri-apps/cli@2.13.0 dev`（先另开一个终端跑 `npm run dev`），窗口里走真实 IPC。
+
 ## 目录
 
 - `version.json` — 版本坐标**唯一真源**；`tauri.conf.json` 与 `Cargo.toml` 里的版本号是它的副本。
+- `package.json` / `vite.config.mjs` — 前端开发与构建，产物 `dist/` 由 Tauri 打进包。
 - `scripts/version.mjs` — `node scripts/version.mjs --sync` 把真源写进两个副本；`--check` 校验三者一致（CI 跑这个）。
 - `src-tauri/` — Tauri 主程序，只管界面、设备、侧车进程和窗口。
 - `src/` — 设备管理窗前端。
 - `sidecar/` — Node 侧车，对主程序只开 `127.0.0.1` 控制口。
+- `scripts/launcher-cli.mjs` — 无界面调试入口。
+- `docs/` — CLI、CI 与发版手册。
 - `.github/workflows/` — 构建、release、自检。
 
 JSON 文件刻意不加文件头注释（注释会破坏解析），用途见上面的目录说明和文件名；其余文本文件都在开头写了用途。
@@ -56,9 +83,13 @@ JSON 文件刻意不加文件头注释（注释会破坏解析），用途见上
 
 分发两条都走：APP 分发系统放安装包和版本清单，按正式 / 测试渠道发；GitHub release 打同样的包。两条渠道必须指向**同一份包、同一个 sha256**，不能平台一份、GitHub 另一份内容不同。分发平台不用为启动器加产品类型，一条应用记录加多版本就够；那侧真正要补的是 Linux 平台支持（白名单、包格式、数据库枚举、前端下拉、对外文档）。Linux 的 x64/arm64 用 `stable-x64` / `stable-arm64` 两条渠道区分，不动分发平台现有的 ABI 判据。
 
-更新器启动时和定期各查一次版本清单，比本地新就提示下载。下载后先按清单逐项核对 sha256 和大小，清单带签名时用内置公钥验 Ed25519——离线私钥签名、客户端只放公钥，验不过不装。下载 / 验签 / 安装 / 切换分步走，任何一步失败都保持现状，退回旧版继续用。签名私钥不进仓、不进分发服务器，只在仓库密钥里；没配私钥时清单不带签名，更新器只做 sha256 校验。
+打开界面时自动检查一次版本清单，有新版就显示版本对比与更新说明（清单里的 `notes`，参与签名），随后自动下载、校验、安装并重启，不需要用户再去点。下载按清单核对 sha256 和大小，清单带签名时用内置公钥验 Ed25519——离线私钥签名、客户端只放公钥，验不过不装。下载 / 验签 / 安装 / 切换分步走，任一步失败都保持旧版可用，并把失败阶段和原因显示出来；上次更新的结果写在 `~/.dsh/launcher/update-status.json`，下次打开展示一次。
+
+平台安装差异：macOS 必须退出后替换 `/Applications` 里的应用再拉起（自动做，用户看不到拖拽步骤）；Windows 退出后用 `msiexec /i` 等安装结束再重启；Linux AppImage 覆盖原文件，deb 走 `pkexec dpkg -i`，没有 polkit 时给手动命令。
 
 `launcher-v<版本>` 标签的 release 工作流在生成清单后用私钥签名；公证工作流回写 sha256 后用同一把私钥重签。公钥固定写死在侧车里，换钥必须发新版。
+
+完整发版步骤（版本坐标、更新说明文件、自检、打 tag、验收、失败处置）见 [docs/release-runbook.md](docs/release-runbook.md)，CI 的触发、并发与降级见 [docs/ci.md](docs/ci.md)。
 
 ## macOS 公证：两条轨都发
 

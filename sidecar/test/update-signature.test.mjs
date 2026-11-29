@@ -47,6 +47,20 @@ test('正确签名：验签器与纯验签函数都通过', async () => {
   assert.equal(await createEd25519Verifier(publicPem)({ manifest, asset, file }), true)
 })
 
+test('notes / appName / assetBaseUrl 都进签名载荷，改 notes 后验签失败', async () => {
+  const manifest = signed({
+    ...base,
+    notes: '本次更新修复若干问题',
+    appName: 'DSH Launcher',
+    assetBaseUrl: 'https://example.test/release',
+  })
+  assert.equal(verifyManifestSignature(manifest, publicPem), true)
+  assert.match(canonicalManifestJson(manifest), /"notes":"本次更新修复若干问题"/)
+  const tampered = { ...manifest, notes: '改过的更新说明' }
+  assert.equal(verifyManifestSignature(tampered, publicPem), false)
+  assert.equal(await createEd25519Verifier(publicPem)({ manifest: tampered, asset, file }), false)
+})
+
 test('改清单字段后签名失效', async () => {
   const manifest = signed(base)
   manifest.version = '0.3.0'

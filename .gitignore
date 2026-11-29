@@ -22,3 +22,9 @@ credentials/
 *.log
 .DS_Store
 Thumbs.db
+
+# CI 与本地打包时生成的随包资源与中间产物
+src-tauri/node-runtime/
+src-tauri/sidecar/
+src-tauri/bundle-resources.json
+release-assets/

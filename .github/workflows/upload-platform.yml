@@ -1,13 +1,10 @@
 # 文件用途：把 GitHub release 上的启动器安装包同步到 APP 分发平台。
 #
-# 主/备关系：GitHub release 是安装包的主入口，分发平台只是备用。平台上传失败要让这一步
+# 主/备关系：GitHub release 是安装包的主入口，分发平台只是备用。平台上传失败要让工作流
 # 红出来、有人来处理，但绝不能回删 GitHub release —— 主入口一旦被删，两条路一起断。
 #
-# Linux 暂未上线：分发平台的 Linux 平台支持代码已在那侧本地提交，还没推到线上；所以
-# linux-x64 / linux-arm64 的包这轮只留在 GitHub release，平台侧先跳过并在 summary 说明。
-# 映射与渠道（stable-x64 / stable-arm64）先写在这里，等平台上线后把跳过分支去掉即可。
-#
-# 本轮只新建这一个工作流文件，不执行、不编译、不 push。
+# Linux 用独立的 DIST_APP_ID_LINUX：没配就跳过 Linux 资产并在 summary 说明，配置了就照常上传。
+# 映射与渠道（stable-x64 / stable-arm64）写在这里，平台侧不需要知道 GitHub 的文件名规则。
 
 name: 同步安装包到分发平台
 
@@ -35,6 +32,7 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        startsWith(github.event.workflow_run.head_branch, 'launcher-v'))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -87,8 +85,7 @@ jobs:
       # 只调 POST /api/open/apps/{id}/versions（ci:write）。真实 multipart 字段以
       # rust/src/api/versions/upload.rs 为准：必填 file / version_name / build_number，
       # 可选 channel / is_public / is_latest / status，文本字段按字符串传。
-      # 平台按 apps.platform 校验安装包扩展名，所以一个 App 记录只收对应平台的包；
-      # 若 macOS / Windows 是两条记录，可用可选 secret 分别指定，缺省都回落到 DIST_APP_ID。
+      # 平台按 apps.platform 校验安装包扩展名，所以一个 App 记录只收对应平台的包。
       - name: 按平台上传安装包并尝试清单
         if: steps.creds.outputs.ready == 'true'
         env:
@@ -109,10 +106,11 @@ jobs:
           const base = process.env.DIST_BASE_URL.replace(/\/+$/, '')
           const token = process.env.DIST_API_TOKEN
           const version = process.env.VERSION
+          // Linux 用独立 App 记录：没配就跳过 Linux 资产，不能把 linux 包装到 macOS 的 App 下。
           const appIds = {
             macos: process.env.DIST_APP_ID_MACOS || process.env.DIST_APP_ID,
             windows: process.env.DIST_APP_ID_WINDOWS || process.env.DIST_APP_ID,
-            linux: process.env.DIST_APP_ID_LINUX || process.env.DIST_APP_ID,
+            linux: process.env.DIST_APP_ID_LINUX,
           }
           const accepted = {
             macos: ['.dmg', '.zip'],
@@ -144,25 +142,44 @@ jobs:
             if (name.includes('amd64') || name.includes('x64')) return 'stable-x64'
             return 'stable'
           }
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
           // 用 Node 内置 fetch / FormData / Blob，不装任何 npm 依赖。
+          // 跨境链路偶发超时/5xx：最多试 3 次，退避 1s、2s；4xx 是请求本身的问题，不重试。
           async function upload(platform, file, filename, channel) {
-            const form = new FormData()
-            form.set('file', new Blob([readFileSync(file)]), filename)
-            form.set('version_name', version)
-            form.set('build_number', version)
-            form.set('channel', channel)
-            form.set('is_public', 'true')
-            form.set('is_latest', 'true')
-            form.set('status', 'active')
-            const res = await fetch(`${base}/api/open/apps/${appIds[platform]}/versions`, {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${token}` },
-              body: form,
-            })
-            const text = await res.text()
-            let payload = null
-            try { payload = JSON.parse(text) } catch { /* 非 JSON 一律按失败处理 */ }
-            return { ok: res.ok && !!payload?.data, status: res.status, body: text }
+            const bytes = readFileSync(file)
+            let last = { ok: false, status: 0, body: '未发起请求' }
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                const form = new FormData()
+                form.set('file', new Blob([bytes]), filename)
+                form.set('version_name', version)
+                form.set('build_number', version)
+                form.set('channel', channel)
+                form.set('is_public', 'true')
+                form.set('is_latest', 'true')
+                form.set('status', 'active')
+                const res = await fetch(`${base}/api/open/apps/${appIds[platform]}/versions`, {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${token}` },
+                  body: form,
+                })
+                const text = await res.text()
+                let payload = null
+                try { payload = JSON.parse(text) } catch { /* 非 JSON 一律按失败处理 */ }
+                last = { ok: res.ok && !!payload?.data, status: res.status, body: text }
+                const retryable = res.status >= 500 || res.status === 429
+                if (last.ok || !retryable) return last
+              } catch (error) {
+                last = { ok: false, status: 0, body: String(error?.message ?? error) }
+              }
+              if (attempt < 2) {
+                const wait = 1000 * 2 ** attempt
+                note(`- ${filename} 第 ${attempt + 1} 次上传失败（HTTP ${last.status}），${wait / 1000}s 后重试`)
+                await sleep(wait)
+              }
+            }
+            return last
           }
 
           const assets = walk('release-assets')
@@ -173,8 +190,7 @@ jobs:
           for (const asset of assets) {
             const platform = platformOf(asset.key)
             if (!platform) continue // launcher-manifest.json 后面单独处理
-            if (platform === 'linux') {
-              // Linux 平台暂未上线：包只在 GitHub release，平台侧跳过、不回删 release。
+            if (platform === 'linux' && !appIds.linux) {
               skippedLinux++
               continue
             }
@@ -195,7 +211,7 @@ jobs:
             }
           }
           if (skippedLinux) {
-            note(`- Linux 平台暂未上线，跳过 ${skippedLinux} 个 Linux 安装包；GitHub release 是当前 Linux 唯一入口`)
+            note(`- DIST_APP_ID_LINUX 未配置，跳过 ${skippedLinux} 个 Linux 安装包；GitHub release 是当前 Linux 唯一入口`)
           }
 
           // 清单作为文本文件也尝试传一份；平台只收安装包，.json 会被扩展名校验挡住。
@@ -216,7 +232,9 @@ jobs:
           }
 
           note(`平台同步完成：成功 ${uploaded} 个，失败 ${failed} 个`)
-          // GitHub 是主入口，绝不能回删；境外 runner 到平台这条跨境链路本来就不稳，
-          // 上传失败写进 summary 让人看见就行，不把整个工作流标红、也不影响主发布。
-          if (failed) note(`- ${failed} 个上传失败；GitHub release 资产完整，可在本机按同样字段补传`)
+          // 失败写在 summary 里也给退出码：备用链路坏了要有人看见，不能静默绿着。
+          if (failed) {
+            note(`- ${failed} 个上传失败；GitHub release 资产完整，可在本机按同样字段补传`)
+            process.exitCode = 1
+          }
           NODE

@@ -1,9 +1,9 @@
 # 文件用途：五平台安装包构建；打 launcher-v<版本> 时把安装包挂到 GitHub release。
 #
 # Tauri 依赖各平台系统 WebView，没法像 Go 那样在一台机器上交叉编译，所以五个平台
-# 各用原生架构 runner：mac arm64/x64、linux arm64/x64、win x64。前端 src 由
-# frontendDist 打进包，侧车脚本通过构建时的 bundle.resources 随包走；签名 / 公证
-# 凭据到位前这里只产出未签名的安装包。
+# 各用原生架构 runner：mac arm64/x64、linux arm64/x64、win x64。前端由 Vite 构建成
+# dist/（package.json 尚未出现时沿用 src/ 静态入口），侧车脚本通过构建时的
+# bundle.resources 随包走；签名 / 公证凭据到位前这里只产出未签名的安装包。
 #
 # 本轮不改分发平台，也不在本地执行 / 编译。版本清单仍是更新器与分发的共同真源，
 # 两条渠道必须指向同一份包和同一个校验值。
@@ -19,6 +19,9 @@ on:
       - 'src/**'
       - 'sidecar/**'
       - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'vite.config.mjs'
       - 'version.json'
       - '.github/workflows/build.yml'
   workflow_dispatch:
@@ -26,9 +29,15 @@ on:
 permissions:
   contents: read
 
+# 同一分支连推时取消旧构建；tag 构建不取消，发布到一半被打断会留下半套资产。
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build:
     name: 构建（${{ matrix.platform }}）
+    # 五平台腿并行构建，一个平台红了不影响其它平台出包。
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +63,7 @@ jobs:
             bundles: msi
             bundle_dirs: msi
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -64,6 +74,13 @@ jobs:
           node-version: '26.8.1'
       - uses: dtolnay/rust-toolchain@stable
 
+      # Rust 依赖编译结果按平台分开缓存；构建失败也保存，重跑时能接着用。
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: build-${{ matrix.platform }}
+          cache-on-failure: true
+
       # Tauri 2 要 WebKitGTK 4.1；Ubuntu 22.04 的源里就有，也是最低 glibc 基准。
       - name: 装 Linux 构建依赖
         if: startsWith(matrix.platform, 'linux-')
@@ -71,10 +88,25 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      # frontendDist 已指向 ../src，这里只挡住配置被改歪或前端文件缺失。
+      # 前端迁到 Vite 后由根目录 package.json 产出 dist/；迁移尚未落地时继续用 src/ 静态入口，
+      # 两种状态都不让流水线崩。
+      - name: 装前端依赖并构建
+        run: |
+          if [ -f package.json ]; then
+            npm ci
+            npm run build
+          else
+            echo "package.json 尚未出现，沿用 src/ 静态前端" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # frontendDist 指向 Vite 产物 ../dist；构建前先确认配置和产物都在。
       - name: 核对前端入口
         run: |
-          node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')); if (c.build.frontendDist!=='../src') throw new Error('frontendDist 不是 ../src'); for (const f of ['src/index.html','src/app.js','src/style.css']) if (!fs.existsSync(f)) throw new Error('缺少 '+f)"
+          if [ -f package.json ]; then
+            node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')); if (c.build.frontendDist!=='../dist') throw new Error('frontendDist 不是 ../dist'); if (!fs.existsSync('dist/index.html')) throw new Error('缺少 dist/index.html')"
+          else
+            node -e "const fs=require('fs'); const c=JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json','utf8')); if (c.build.frontendDist!=='../src') throw new Error('frontendDist 不是 ../src'); for (const f of ['src/index.html','src/app.js','src/style.css']) if (!fs.existsSync(f)) throw new Error('缺少 '+f)"
+          fi
           test -f sidecar/src/index.js
 
       # 侧车配对走共享连接引擎。发布包里不能靠「本机恰好装了插件」这种前提，
@@ -90,28 +122,15 @@ jobs:
         working-directory: .engine
         run: npm install --ignore-scripts --no-audit --no-fund
 
-      # 侧车要在没有系统 node 的机器上也能起来：按平台把官方 Node 运行时解压到
-      # src-tauri/node-runtime，主程序从 resource_dir 下的 bin/node 或 node.exe 找它。
-      - name: 把官方 Node 运行时放进随包资源
-        run: node scripts/bundle-node.mjs ${{ matrix.platform }}
+      # 侧车、共享引擎与官方 Node 运行时一起拼进随包资源：脚本按平台解压 Node 运行时到
+      # src-tauri/node-runtime，并把侧车和共享包放到 src-tauri/sidecar；公证工作流复用同一份脚本。
+      - name: 拼装侧车与 Node 运行时
+        run: node scripts/ci-prepare-sidecar.mjs --node-runtime ${{ matrix.platform }}
 
-      # tauri.conf.json 不在本轮改动范围内，构建时用临时合并配置把侧车脚本打进资源目录；
-      # 主程序按 sidecar/src/index.js 在 resource_dir 下找入口。共享包放在侧车的
-      # node_modules 下，侧车按包名就能加载，不用依赖机器上的全局路径。
-      - name: 把侧车放进随包资源
-        working-directory: src-tauri
-        run: |
-          mkdir -p sidecar/node_modules/dsh-remote-engine
-          cp ../sidecar/package.json sidecar/package.json
-          cp -R ../sidecar/src sidecar/src
-          cp -R ../.engine/. sidecar/node_modules/dsh-remote-engine/
-          rm -rf sidecar/node_modules/dsh-remote-engine/.git
-          printf '%s\n' '{"bundle":{"resources":["sidecar","node-runtime"]}}' > bundle-resources.json
-
-      # Tauri CLI 只在流水线里临时用一次，不写进 package.json，也不装本地原生依赖。
+      # Tauri CLI 固定次版本：@2 浮动会让同一份源码在不同时间打出不同的包。
       - name: 构建安装包
         working-directory: src-tauri
-        run: npx --yes @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} --config bundle-resources.json
+        run: npx --yes @tauri-apps/cli@2.13.0 build --bundles ${{ matrix.bundles }} --config bundle-resources.json
 
       # 凭据到位前不签名，SmartScreen 会拦首次安装；凭据齐了就在同一个 MSI 上原地签，
       # 签完再进 stage，release 清单算的自然是签名后的 sha256。
@@ -169,23 +188,50 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/launcher-v')
     needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      # 生成更新说明要拿上一个 launcher tag 做区间，必须带完整历史。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '26.8.1'
 
       # tag 与版本坐标不一致时，release 的包名和内容会对不上，先挡住。
       - name: 核对 tag 与版本坐标
+        id: ver
         run: |
           v=$(node -p "require('./version.json').version")
           if [ "launcher-v$v" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME 与 version.json 的 $v 不一致" >&2
             exit 1
           fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "准备发布 $v"
+
+      # 更新说明只有一个来源：release-notes/<版本>.md 存在就用它，否则用上一个 launcher tag 到 HEAD 的提交标题。
+      # 同一份文本既写进版本清单（参与签名、更新器展示），也当 release 正文，避免两边不一致。
+      - name: 生成更新说明
+        id: notes
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          out="$RUNNER_TEMP/release-notes-$VERSION.md"
+          if [ -f "release-notes/$VERSION.md" ]; then
+            cp "release-notes/$VERSION.md" "$out"
+          else
+            prev=$(git tag --list 'launcher-v*' --sort=-v:refname | grep -v "^$GITHUB_REF_NAME$" | head -1)
+            if [ -n "$prev" ]; then
+              git log --no-merges --pretty='- %s' "$prev..HEAD" > "$out"
+            else
+              git log --no-merges --pretty='- %s' | head -50 > "$out"
+            fi
+          fi
+          if [ ! -s "$out" ]; then echo "本版未提供更新说明" > "$out"; fi
+          echo "file=$out" >> "$GITHUB_OUTPUT"
 
       - uses: actions/download-artifact@v4
         with:
@@ -193,10 +239,30 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      # 资产名统一成 DSH.Launcher_<版本>_<arch>.<ext>，清单键、downloadName、release 资产名、
+      # 公证覆盖四处都用这一个名字，不再依赖「GitHub 会把空格换成点」。
+      - name: 统一资产命名
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: node scripts/ci-normalize-assets.mjs normalize release-assets "$VERSION"
+
+      # 五个平台缺一个就不发：缺资产的 release 会让更新器在某个平台挑不到包。
+      - name: 核对五平台资产齐全
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: node scripts/ci-normalize-assets.mjs verify release-assets "$VERSION"
+
       # 清单是更新器与公证回写的共同真源：未公证版先写 notarized=false，公证工作流随后
       # 把同版本资产的 sha256 与标记改掉，版本号不变。APP 分发平台上传时要用同一份包。
       - name: 生成版本清单
-        run: node scripts/manifest.mjs generate release-assets launcher-manifest.json
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          NOTES_FILE: ${{ steps.notes.outputs.file }}
+        run: >-
+          node scripts/manifest.mjs generate release-assets launcher-manifest.json "$VERSION"
+          --notes "$NOTES_FILE"
+          --app-name "DSH Launcher"
+          --asset-base-url "https://github.com/WNLUO/dsh-desktop-launcher/releases/latest/download"
 
       # 清单签名放在最后：公证工作流回写 sha256 后会用同一把私钥重签，版本号不变。
       # 没配私钥就不签，更新器按「有签名才验」的规矩办；sha256 校验照样在。
@@ -216,9 +282,9 @@ jobs:
       - name: 挂到 release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ steps.notes.outputs.file }}
           files: |
             release-assets/**
             launcher-manifest.json
-          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

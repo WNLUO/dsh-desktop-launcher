@@ -37,11 +37,14 @@ test('线路表覆盖规格列出的全部通道', () => {
   ])
 })
 
-test('控制口路由只覆盖设备管理的最小集合', () => {
+test('控制口路由覆盖设备管理与 CLI 需要的状态 / 诊断入口', () => {
   assert.deepEqual([...CONTROL_ROUTES], [
+    'status',
+    'diag',
     'device.list',
     'device.add',
     'device.open',
+    'device.close',
     'device.remove',
     'route.status',
   ])

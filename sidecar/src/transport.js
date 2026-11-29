@@ -227,3 +227,115 @@ export function probeRemote(binding, route, options = {}) {
 export function callRemoteControl(binding, route, control, options = {}) {
   return remoteApi('callRemoteControl')(binding, route, control, options)
 }
+
+/* ── 按共享策略逐条拨线路：每种通道都试到，失败证据留给诊断 ─────────── */
+
+const PROBE_CONCURRENCY = 4
+
+/** 多条线路都失败时挑一个最有信息量的错误码：终态 > 诊断类 > 唯一的那个，其余按连通失败。 */
+const TERMINAL_CODES = ['REMOTE_REVOKED', 'REMOTE_EXPIRED', 'REMOTE_AUTH', 'REMOTE_VERSION']
+const DIAGNOSTIC_CODES = ['REMOTE_PROXY', 'REMOTE_PROXY_CONFIGURED', 'REMOTE_INTERCEPTED', 'REMOTE_HELPER_RESTARTING']
+
+export function pickErrorCode(codes) {
+  const unique = [...new Set(codes.filter(Boolean))]
+  if (!unique.length) return 'REMOTE_CONNECT'
+  if (unique.length === 1) return unique[0]
+  for (const code of TERMINAL_CODES) if (unique.includes(code)) return code
+  for (const code of DIAGNOSTIC_CODES) if (unique.includes(code)) return code
+  return 'REMOTE_CONNECT'
+}
+
+/**
+ * 并发逐条探测所有候选（每批最多 4 条），每条都真拨一次。
+ * 单条失败不抛：结果里带错误码，供调用方排序、诊断与 details 回传。
+ *
+ * @returns {Promise<Array<{route: object, ok: boolean, latencyMs: number|null, code: string|null}>>}
+ */
+export async function probeRoutes(binding, candidates, probe, options = {}) {
+  const list = (Array.isArray(candidates) ? candidates : []).filter((route) => route && route.url)
+  if (!list.length) return []
+  if (typeof probe !== 'function') throw new Error('共享连接引擎不可用：缺少 probeRemote')
+  const results = new Array(list.length)
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < list.length) {
+      const index = cursor++
+      const route = list[index]
+      try {
+        const ms = await probe(binding, route, { expiresAt: options.expiresAt })
+        results[index] = { route, ok: true, latencyMs: Number.isFinite(ms) ? Math.round(ms) : null, code: null }
+      } catch (error) {
+        results[index] = { route, ok: false, latencyMs: null, code: error?.code || 'REMOTE_CONNECT' }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(PROBE_CONCURRENCY, list.length) }, worker))
+  return results
+}
+
+/**
+ * 按已排好的候选顺序打开第一条能用的远端加密流。
+ *
+ * - 有探测器（生产：共享 probeRemote）时先并发逐条探测，每种通道都真拨一次；探测通过的按
+ *   时延排队先开，剩下的仍留作后备，绝不截断候选。
+ * - 没有探测器（自检注入假实现）时按顺序逐条开，同样不截断。
+ * - 每条线路的时延与错误码都记进证据，全部失败时随 error.details 原样交回控制口。
+ *
+ * @param {object} binding 绑定 + 本机凭据
+ * @param {Array<{url: string, channel: string}>} candidates 已排好序的候选
+ * @param {{openStream?: Function, probe?: Function|null, expiresAt?: number,
+ *          onProbeResult?: Function, onOpenSuccess?: Function, onOpenFailure?: Function}} [options]
+ * @returns {Promise<{stream: object, host: object, route: object, latencyMs: number|null}>}
+ */
+export async function openFirstRemoteStream(binding, candidates, options = {}) {
+  const list = (Array.isArray(candidates) ? candidates : []).filter((route) => route && route.url)
+  const openStream = options.openStream ?? openRemoteStream
+  const probe = options.probe ?? null
+  const evidence = new Map()
+  const record = (route, entry) => {
+    evidence.set(`${route.channel}|${route.url}`, {
+      url: route.url,
+      channel: route.channel,
+      ok: Boolean(entry.ok),
+      latencyMs: entry.ok && Number.isFinite(entry.latencyMs) ? entry.latencyMs : null,
+      code: entry.ok ? null : entry.code || 'REMOTE_CONNECT',
+    })
+  }
+
+  let order = list
+  if (probe && list.length) {
+    const probed = await probeRoutes(binding, list, probe, options)
+    for (const result of probed) {
+      record(result.route, result)
+      options.onProbeResult?.(result)
+    }
+    const reachable = probed.filter((item) => item.ok)
+      .sort((a, b) => (a.latencyMs ?? Number.MAX_SAFE_INTEGER) - (b.latencyMs ?? Number.MAX_SAFE_INTEGER))
+    const reachableRoutes = new Set(reachable.map((item) => item.route))
+    order = [
+      ...reachable.map((item) => item.route),
+      ...list.filter((route) => !reachableRoutes.has(route)),
+    ]
+  }
+
+  const failures = []
+  for (const route of order) {
+    try {
+      const connection = await openStream(binding, route, { expiresAt: options.expiresAt })
+      const probed = evidence.get(`${route.channel}|${route.url}`)
+      const latencyMs = probed?.latencyMs ?? null
+      record(route, { ok: true, latencyMs })
+      options.onOpenSuccess?.(route, latencyMs)
+      return { ...connection, route, latencyMs }
+    } catch (error) {
+      const code = error?.code || 'REMOTE_CONNECT'
+      failures.push(code)
+      record(route, { ok: false, code })
+      options.onOpenFailure?.(route, code)
+    }
+  }
+
+  const code = pickErrorCode(failures)
+  const details = [...evidence.values()]
+  throw Object.assign(new Error('现有线路都连不上'), { code, details })
+}

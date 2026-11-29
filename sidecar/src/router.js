@@ -6,9 +6,11 @@
  * 隧道和点对点地址由助手现场会合，不写进绑定串。总控订阅的线路映射成通道后
  * 合并进候选，表外的排最后；总控说设备不在线就直接标离线。
  * 2026-11-29：填入候选归一化、合并排序与失败退避；共享包有排序器时优先用。
+ * 2026-11-29：通道顺序改用共享包 ROUTE_CHANNELS（表是唯一真源），并新增按共享包
+ * createRoutePolicy 记账的选路适配器；开流时每拨一条都记时延与错误码。
  */
 
-import { engineFn } from './pairing.js'
+import { getRemoteEngine, engineFn } from './pairing.js'
 
 export const CHANNEL_KINDS = Object.freeze([
   'lan',
@@ -30,7 +32,18 @@ const CHANNEL_ALIASES = Object.freeze({
   thirdparty: 'custom',
 })
 
-const CHANNEL_PRIORITY = new Map(CHANNEL_KINDS.map((kind, index) => [kind, index]))
+/**
+ * 通道顺序只从共享包的 ROUTE_CHANNELS 派生（缺包时退回本表），侧车不再自己排一份。
+ * 表外通道（含 custom）排最后。
+ */
+const CHANNEL_PRIORITY = (() => {
+  const listed = getRemoteEngine()?.ROUTE_CHANNELS
+  const engineOrder = Array.isArray(listed)
+    ? listed.map((row) => row.channel).filter((channel) => CHANNEL_KINDS.includes(channel))
+    : []
+  const order = engineOrder.length ? engineOrder : CHANNEL_KINDS
+  return new Map([...new Set([...order, 'custom'])].map((kind, index) => [kind, index]))
+})()
 
 const failures = new Map()
 
@@ -145,4 +158,64 @@ export function selectCandidates(candidates) {
     }
   }
   return ranked
+}
+
+/**
+ * 共享包的选路策略适配器：排序、退避与证据全部交给 createRoutePolicy，侧车只负责喂事实。
+ * 每台设备一个（scope 用实例号），证据跨多次打开累积；共享包缺失时返回 null，
+ * 由调用方退回本地排序并明确告知。
+ *
+ * @param {string} scope 实例号（证据分账用）
+ * @returns {null | {order: Function, advance: Function, success: Function,
+ *                   verified: Function, failure: Function, drop: Function}}
+ */
+export function createRoutePolicyAdapter(scope = 'launcher') {
+  const factory = engineFn(['createRoutePolicy'])
+  if (typeof factory !== 'function') return null
+  let policy
+  try {
+    policy = factory()
+  } catch {
+    return null
+  }
+  if (!policy || typeof policy.orderRouteCandidates !== 'function') return null
+  const call = (fn, ...args) => {
+    try {
+      return policy[fn](...args)
+    } catch {
+      return undefined
+    }
+  }
+  return {
+    /** 按共享策略排序（含退避中的候选）；参数形状与引擎一致。 */
+    order(candidates, currentUrl = '', suspended = []) {
+      const sorted = call('orderRouteCandidates', candidates, currentUrl, suspended, scope)
+      return Array.isArray(sorted) && sorted.length === candidates.length ? sorted : candidates
+    },
+    /** 一轮开始：推进证据钟，让过期证据作废。 */
+    advance(candidateCount, probeLimit) {
+      call('advanceRouteEvidenceRound', candidateCount, probeLimit, scope)
+    },
+    /** 拨通并开始用这条线路：记时延、清失败惩罚。 */
+    success(url, latencyMs) {
+      if (Number.isFinite(latencyMs)) call('noteRouteLatency', url, latencyMs, undefined, scope)
+      call('noteRouteProven', url, scope)
+    },
+    /** 探测通过（还没开始用）：记时延与「归属这台设备」的证据。 */
+    verified(url, latencyMs) {
+      if (Number.isFinite(latencyMs)) call('noteRouteLatency', url, latencyMs, undefined, scope)
+      call('noteRouteVerified', url, scope)
+    },
+    failure(url) {
+      call('noteRouteFailure', url, scope)
+    },
+    /** 流断了：加重惩罚，下次少排前面。 */
+    drop(url) {
+      call('noteStreamDrop', url, scope)
+    },
+    /** 换网时清空这台设备的证据。 */
+    forget() {
+      call('forgetRouteFacts', scope)
+    },
+  }
 }

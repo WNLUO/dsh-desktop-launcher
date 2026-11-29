@@ -10,6 +10,7 @@ import { getRemoteEngine } from '../src/pairing.js'
 import {
   connect, getSession, listSessions, disconnect, revokeSessionsForInstance,
   openRemoteStream, probeRemote, callRemoteControl,
+  probeRoutes, openFirstRemoteStream, pickErrorCode,
 } from '../src/transport.js'
 
 test('注入通道能建会话、收发消息并断开', async () => {
@@ -132,4 +133,65 @@ test('共享包缺少远端入口时明确报错', async () => {
   } finally {
     engine.openRemoteStream = original
   }
+})
+
+
+test('逐条探测不抛：失败的带错误码，成功的带时延，顺序与候选一致', async () => {
+  const routes = [
+    { url: 'http://a', channel: 'lan' },
+    { url: 'http://b', channel: 'ipv6' },
+    { url: 'http://c', channel: 'relay' },
+  ]
+  const probe = async (_binding, route) => {
+    if (route.url === 'http://b') throw Object.assign(new Error('dead'), { code: 'REMOTE_TIMEOUT' })
+    return route.url === 'http://c' ? 42 : 7
+  }
+  const probed = await probeRoutes({ instanceId: 'i' }, routes, probe)
+  assert.deepEqual(probed.map((item) => [item.route.url, item.ok, item.latencyMs, item.code]), [
+    ['http://a', true, 7, null],
+    ['http://b', false, null, 'REMOTE_TIMEOUT'],
+    ['http://c', true, 42, null],
+  ])
+  await assert.rejects(() => probeRoutes({}, routes, null), /缺少 probeRemote/)
+})
+
+test('多线路全失败时挑最有信息量的错误码', () => {
+  assert.equal(pickErrorCode([]), 'REMOTE_CONNECT')
+  assert.equal(pickErrorCode(['REMOTE_TIMEOUT']), 'REMOTE_TIMEOUT')
+  assert.equal(pickErrorCode(['REMOTE_TIMEOUT', 'REMOTE_CONNECT']), 'REMOTE_CONNECT')
+  assert.equal(pickErrorCode(['REMOTE_TIMEOUT', 'REMOTE_AUTH']), 'REMOTE_AUTH')
+  assert.equal(pickErrorCode(['REMOTE_CONNECT', 'REMOTE_INTERCEPTED']), 'REMOTE_INTERCEPTED')
+})
+
+test('按顺序开流：第一条不通换下一条，证据记下每条的错误码', async () => {
+  const calls = []
+  const openStream = async (_binding, route) => {
+    calls.push(route.url)
+    if (route.url === 'http://a') throw Object.assign(new Error('dead'), { code: 'REMOTE_TIMEOUT' })
+    return { stream: { destroy() {} }, host: { port: 1, token: 't' } }
+  }
+  const result = await openFirstRemoteStream({ instanceId: 'i' }, [
+    { url: 'http://a', channel: 'lan' },
+    { url: 'http://b', channel: 'tunnel' },
+  ], { openStream, probe: null })
+  assert.equal(result.route.url, 'http://b')
+  assert.deepEqual(calls, ['http://a', 'http://b'])
+
+  const failing = async (_binding, route) => {
+    throw Object.assign(new Error('dead'), { code: route.channel === 'lan' ? 'REMOTE_TIMEOUT' : 'REMOTE_AUTH' })
+  }
+  await assert.rejects(
+    () => openFirstRemoteStream({ instanceId: 'i' }, [
+      { url: 'http://a', channel: 'lan' },
+      { url: 'http://c', channel: 'relay' },
+    ], { openStream: failing, probe: null }),
+    (error) => {
+      assert.equal(error.code, 'REMOTE_AUTH')
+      assert.deepEqual(error.details.map((item) => [item.url, item.channel, item.code]), [
+        ['http://a', 'lan', 'REMOTE_TIMEOUT'],
+        ['http://c', 'relay', 'REMOTE_AUTH'],
+      ])
+      return true
+    },
+  )
 })

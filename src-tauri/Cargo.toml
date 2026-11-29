@@ -1,7 +1,7 @@
 # 文件用途：启动器主程序的 Rust 清单。Tauri 只负责窗口与生命周期，协议在 Node 侧车。
 [package]
 name = "dsh-desktop-launcher"
-version = "0.1.2"
+version = "0.2.0"
 description = "DSH 桌面启动器"
 edition = "2024"
 

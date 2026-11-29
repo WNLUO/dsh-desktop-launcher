@@ -23,7 +23,7 @@ export function canonicalize(value) {
   return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalize(value[key])}`).join(',')}}`
 }
 
-/** 签名载荷是去掉 signature 字段后的清单规范化 JSON。 */
+/** 签名载荷是去掉 signature 字段后的清单规范化 JSON；notes 等新增字段自动纳入签名。 */
 export function canonicalManifestJson(manifest) {
   const unsigned = { ...manifest }
   delete unsigned.signature

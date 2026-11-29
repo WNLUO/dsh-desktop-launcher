@@ -1,6 +1,10 @@
 // 文件用途：Tauri 应用装配与设备管理 IPC。四个设备命令真实走侧车回环控制口，
 // 侧车进程由这里拉起并回收；窗口只指向侧车给的一次性回环地址，不传凭据。
-// 更新命令同样走控制口：检查版本、下发下载验签任务，拿到路径后按平台交给系统安装器。
+// 更新命令与安装编排在 update 模块：检查版本、下载验签、按平台准备安装包，应用退出后由 helper 完成替换。
+
+mod helper_script;
+mod install_plan;
+mod update;
 
 use std::collections::hash_map::RandomState;
 use std::env;
@@ -30,15 +34,6 @@ pub struct DeviceView {
     instance_id: String,
     name: String,
     status: String,
-}
-
-/// 更新检查结果只暴露版本号与布尔值；清单内容、下载地址都不进 IPC。
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateView {
-    current_version: String,
-    manifest_version: String,
-    available: bool,
 }
 
 struct Sidecar {
@@ -234,17 +229,45 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-/// 错误响应只取 error code；sidecar 的 message 可能带内部细节，不往前端和日志里带。
+/// 错误响应取 code、message，有 stage 时带上：界面要看懂是哪一步失败。
+/// 只取这几个文本字段，不把整个响应体（可能含清单内容）带回前端或日志。
 fn control_error(body: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|error| error.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "侧车控制口返回错误".into())
+    let value = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(value) => value,
+        Err(_) => return "侧车控制口返回错误".into(),
+    };
+    // error 既可能是字符串错误码，也可能是带 code/message/stage 的对象，两处都找。
+    let error = value.get("error");
+    let pick = |key: &str| -> Option<String> {
+        error
+            .and_then(|item| item.get(key))
+            .and_then(|item| item.as_str())
+            .map(str::to_string)
+            .or_else(|| {
+                value
+                    .get(key)
+                    .and_then(|item| item.as_str())
+                    .map(str::to_string)
+            })
+    };
+    let code = error
+        .and_then(|item| item.as_str())
+        .map(str::to_string)
+        .or_else(|| pick("code"));
+    let message = pick("message").filter(|item| !item.is_empty());
+    let stage = pick("stage").filter(|item| !item.is_empty());
+    match (message, stage, code) {
+        (Some(message), Some(stage), Some(code)) => {
+            format!("{message}（阶段：{stage}，错误码：{code}）")
+        }
+        (Some(message), Some(stage), None) => format!("{message}（阶段：{stage}）"),
+        (Some(message), None, Some(code)) => format!("{message}（错误码：{code}）"),
+        (Some(message), None, None) => message,
+        (None, Some(stage), Some(code)) => format!("侧车控制口错误：{code}（阶段：{stage}）"),
+        (None, Some(stage), None) => format!("侧车控制口错误（阶段：{stage}）"),
+        (None, None, Some(code)) => format!("侧车控制口错误：{code}"),
+        (None, None, None) => "侧车控制口返回错误".into(),
+    }
 }
 
 fn post_control(address: SocketAddr, token: &str, route: &str, body: &str) -> Result<String, String> {
@@ -364,6 +387,13 @@ fn add_device(app: AppHandle, invitation: String) -> Result<DeviceView, String> 
 /// 让侧车开一次性回环入口，再开独立窗口指向它。
 #[tauri::command]
 async fn open_device(app: AppHandle, instance_id: String) -> Result<(), String> {
+    // 先看窗口是否已经存在：重复点「打开」只聚焦，不能再调侧车（会关掉正在用的网关）。
+    let label = window_label(&instance_id);
+    if let Some(window) = app.get_webview_window(&label) {
+        let _ = window.set_focus();
+        return Ok(());
+    }
+
     let (address, token) = ensure_sidecar(&app)?;
     let payload = serde_json::json!({ "instanceId": instance_id }).to_string();
     let response = post_control(address, &token, "device.open", &payload)?;
@@ -377,14 +407,6 @@ async fn open_device(app: AppHandle, instance_id: String) -> Result<(), String> 
         return Err("窗口地址不是本机回环地址".into());
     }
     let url = WebviewUrl::External(parsed);
-
-    let label = window_label(&instance_id);
-    if app.get_webview_window(&label).is_some() {
-        if let Some(window) = app.get_webview_window(&label) {
-            let _ = window.set_focus();
-        }
-        return Ok(());
-    }
 
     let handle = app.clone();
     let title = format!("设备 {instance_id}");
@@ -431,142 +453,6 @@ fn app_version() -> String {
     current_version().to_string()
 }
 
-/// 查一次更新；清单内容不出控制口，只把版本与是否有新版给界面。
-#[tauri::command]
-fn check_update(app: AppHandle) -> Result<UpdateView, String> {
-    let (address, token) = ensure_sidecar(&app)?;
-    let payload = serde_json::json!({ "currentVersion": current_version() }).to_string();
-    let response = post_control(address, &token, "update.check", &payload)?;
-    let value = json_body(&response)?;
-    let manifest_version = value
-        .get("manifestVersion")
-        .and_then(|version| version.as_str())
-        .ok_or_else(|| "更新检查响应缺少版本号".to_string())?;
-    let current = value
-        .get("currentVersion")
-        .and_then(|version| version.as_str())
-        .unwrap_or(current_version());
-    Ok(UpdateView {
-        current_version: current.to_string(),
-        manifest_version: manifest_version.to_string(),
-        available: value.get("available").and_then(|flag| flag.as_bool()).unwrap_or(false),
-    })
-}
-
-fn spawn_installer(command: &mut Command) -> Result<(), String> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| "启动安装程序失败".into())
-}
-
-/// 路径来自侧车回传且已确认是普通文件；这里只按扩展名交给系统，不自行替换现有版本。
-fn launch_installer(file: &Path) -> Result<(), String> {
-    let extension = file
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    #[cfg(target_os = "macos")]
-    {
-        match extension.as_str() {
-            // updater 已把公证版排在前面，常规路径就是 dmg，交给系统挂载安装。
-            "dmg" => spawn_installer(Command::new("open").arg(file)),
-            "app" => {
-                let name = file
-                    .file_name()
-                    .ok_or_else(|| "更新包文件名无效".to_string())?;
-                let target = Path::new("/Applications").join(name);
-                if target.exists() {
-                    return Err("Applications 里已有同名应用，未覆盖".into());
-                }
-                let status = Command::new("cp")
-                    .arg("-R")
-                    .arg("-n")
-                    .arg(file)
-                    .arg(&target)
-                    .status()
-                    .map_err(|_| "复制应用失败".to_string())?;
-                if !status.success() {
-                    return Err("复制应用失败".into());
-                }
-                spawn_installer(Command::new("open").arg(&target))
-            }
-            _ => Err("暂不支持这种 macOS 更新包".into()),
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        match extension.as_str() {
-            // 不带 /quiet，让用户看得到安装界面。
-            "msi" => spawn_installer(Command::new("msiexec").arg("/i").arg(file)),
-            "exe" => spawn_installer(&mut Command::new(file)),
-            _ => Err("暂不支持这种 Windows 更新包".into()),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if !matches!(extension.as_str(), "deb" | "appimage") {
-            return Err("暂不支持这种 Linux 更新包".into());
-        }
-        if extension == "appimage" {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = std::fs::metadata(file)
-                .map_err(|_| "更新包不可读".to_string())?
-                .permissions();
-            std::fs::set_permissions(
-                file,
-                std::fs::Permissions::from_mode(permissions.mode() | 0o755),
-            )
-            .map_err(|_| "更新包无法设为可执行".to_string())?;
-        }
-        spawn_installer(Command::new("xdg-open").arg(file))
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        let _ = (file, extension);
-        Err("当前系统不支持自动安装".into())
-    }
-}
-
-/// 让侧车重新拉清单、下载并验签；拿到路径后启动系统安装器，不等待安装完成。
-#[tauri::command]
-fn install_update(app: AppHandle, version: String) -> Result<String, String> {
-    let (address, token) = ensure_sidecar(&app)?;
-    let payload = serde_json::json!({
-        "version": version,
-        "currentVersion": current_version(),
-    })
-    .to_string();
-    let response = post_control_with_timeout(
-        address,
-        &token,
-        "update.install",
-        &payload,
-        CONTROL_UPDATE_TIMEOUT,
-    )?;
-    let value = json_body(&response)?;
-    let file = value
-        .get("file")
-        .and_then(|item| item.as_str())
-        .ok_or_else(|| "侧车未回传更新包路径".to_string())?;
-    let path = Path::new(file);
-    let metadata = std::fs::metadata(path)
-        .map_err(|_| "更新包已失效，请重新检查更新".to_string())?;
-    if !metadata.is_file() {
-        return Err("更新包不是普通文件".into());
-    }
-    launch_installer(path)?;
-    Ok("安装程序已打开，按系统提示完成安装".into())
-}
-
 pub fn run() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -575,8 +461,9 @@ pub fn run() {
             open_device,
             remove_device,
             app_version,
-            check_update,
-            install_update
+            update::check_update,
+            update::install_update,
+            update::take_update_status
         ])
         .build(tauri::generate_context!())
         .expect("启动器构建失败");
@@ -585,4 +472,46 @@ pub fn run() {
             stop_sidecar();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_error_keeps_message_for_user() {
+        let text = control_error(r#"{"error":"update_busy","message":"已有安装在进行中"}"#);
+        assert_eq!(text, "已有安装在进行中（错误码：update_busy）");
+    }
+
+    #[test]
+    fn control_error_includes_stage_when_present() {
+        let text = control_error(
+            r#"{"error":"update_install_failed","message":"更新包下载或验签失败","stage":"verify"}"#,
+        );
+        assert_eq!(
+            text,
+            "更新包下载或验签失败（阶段：verify，错误码：update_install_failed）"
+        );
+    }
+
+    #[test]
+    fn control_error_supports_nested_error_object() {
+        let text = control_error(
+            r#"{"error":{"code":"download_failed","message":"下载更新包失败","stage":"download"}}"#,
+        );
+        assert_eq!(
+            text,
+            "下载更新包失败（阶段：download，错误码：download_failed）"
+        );
+    }
+
+    #[test]
+    fn control_error_falls_back_to_code_without_message() {
+        assert_eq!(
+            control_error(r#"{"error":"unknown_route"}"#),
+            "侧车控制口错误：unknown_route"
+        );
+        assert_eq!(control_error("不是 JSON"), "侧车控制口返回错误");
+    }
 }

@@ -76,9 +76,12 @@ export function engineFn(names, fallback = null) {
   return fallback
 }
 
-/** 总控订阅的控制载荷 AAD；共享包没有这个常量，格式由目录订阅模块约定。 */
+/**
+ * 总控控制载荷的信封 AAD：`dsh-history-v1|control|<instanceId>`。
+ * 与宿主 `mirror/history-blob.cjs`、App 侧信封逐字节一致，差一个字节都解不开。
+ */
 export function controlAad(instanceId) {
-  return `control|v1|${instanceId}`
+  return `dsh-history-v1|control|${String(instanceId ?? '')}`
 }
 
 /** 旧调用点还在按名字取这两个 v2 原语，仍从共享包取，不另留一套实现。 */

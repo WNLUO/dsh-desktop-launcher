@@ -32,10 +32,14 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        startsWith(github.event.workflow_run.head_branch, 'launcher-v'))
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
+      # 固定检出触发构建的那个 commit（手动触发时检出对应 tag），不能检默认分支：
+      # main 一前进，重编出来的版本和 release 上的版本就对不上了。
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || format('launcher-v{0}', inputs.version) }}
 
       - uses: actions/setup-node@v4
         with:
@@ -47,11 +51,13 @@ jobs:
         env:
           CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           CERT_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+          KEYCHAIN_PASS: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_PASS: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
-          if [ -z "$CERT_P12" ] || [ -z "$CERT_PASS" ] || [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM" ] || [ -z "$APPLE_PASS" ]; then
+          if [ -z "$CERT_P12" ] || [ -z "$CERT_PASS" ] || [ -z "$KEYCHAIN_PASS" ] || [ -z "$SIGNING_IDENTITY" ] || [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM" ] || [ -z "$APPLE_PASS" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
             echo "公证密钥不齐，跳过；release 上保留未公证版" >> "$GITHUB_STEP_SUMMARY"
           else
@@ -69,6 +75,35 @@ jobs:
             v="${v#launcher-v}"
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      # 检出的 commit 必须就是这次要公证的版本：main 前进后版本对不上时在这里挡住，
+      # 不能出现「按 A 版本公证、覆盖到 B 版本资产」的情况。
+      - name: 核对版本号与检出的版本坐标
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          repo=$(node -p "require('./version.json').version")
+          if [ "$repo" != "$v" ]; then
+            echo "要公证的版本 $v 与检出代码的 version.json $repo 不一致" >&2
+            exit 1
+          fi
+          echo "准备公证 $v"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: notarize-darwin
+          cache-on-failure: true
+
+      # 公证重编前先按 Vite 入口产出 dist/；package.json 尚未出现时沿用 src/ 静态前端。
+      - name: 装前端依赖并构建
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          if [ -f package.json ]; then
+            npm ci
+            npm run build
+          else
+            echo "package.json 尚未出现，沿用 src/ 静态前端" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: 导入签名证书到临时钥匙串
         if: steps.creds.outputs.ready == 'true'
@@ -97,26 +132,23 @@ jobs:
           rustup target add x86_64-apple-darwin
 
       - name: 取共享连接引擎
+        if: steps.creds.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
           repository: WNLUO/dsh-remote-engine
           path: .engine
 
       - name: 装共享连接引擎依赖
+        if: steps.creds.outputs.ready == 'true'
         working-directory: .engine
         run: npm install --ignore-scripts --no-audit --no-fund
 
       # 公证重编必须和 build.yml 一样把侧车、共享引擎和 Node 运行时打进资源目录，否则公证版
       # DMG 里没有 sidecar/src/index.js，主程序起不来侧车，界面就报「找不到随包侧车入口」。
-      - name: 把侧车放进随包资源
-        working-directory: src-tauri
-        run: |
-          mkdir -p sidecar/node_modules/dsh-remote-engine
-          cp ../sidecar/package.json sidecar/package.json
-          cp -R ../sidecar/src sidecar/src
-          cp -R ../.engine/. sidecar/node_modules/dsh-remote-engine/
-          rm -rf sidecar/node_modules/dsh-remote-engine/.git
-          printf '%s\n' '{"bundle":{"resources":["sidecar","node-runtime"]}}' > bundle-resources.json
+      # 拼装逻辑与 build.yml 共用 scripts/ci-prepare-sidecar.mjs，两边不再各写一份。
+      - name: 拼装侧车与共享引擎
+        if: steps.creds.outputs.ready == 'true'
+        run: node scripts/ci-prepare-sidecar.mjs
 
       - name: 签名构建 macOS 两个架构
         if: steps.creds.outputs.ready == 'true'
@@ -128,12 +160,12 @@ jobs:
           # 两个架构共用 node-runtime 目录：每次构建前重新生成对应架构的 node 并显式签名，
           # 否则公证会被嵌套可执行文件未签名拒掉，或把错架构的运行时打进 DMG。
           # entitlements.plist 就在当前工作目录 src-tauri 下，与 hardened runtime 配套。
-          node ../scripts/bundle-node.mjs darwin-arm64
+          node ../scripts/ci-prepare-sidecar.mjs --node-runtime darwin-arm64
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" --entitlements entitlements.plist node-runtime/bin/node
-          npx --yes @tauri-apps/cli@2 build --bundles dmg --target aarch64-apple-darwin --config bundle-resources.json
-          node ../scripts/bundle-node.mjs darwin-x64
+          npx --yes @tauri-apps/cli@2.13.0 build --bundles dmg --target aarch64-apple-darwin --config bundle-resources.json
+          node ../scripts/ci-prepare-sidecar.mjs --node-runtime darwin-x64
           codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" --entitlements entitlements.plist node-runtime/bin/node
-          npx --yes @tauri-apps/cli@2 build --bundles dmg --target x86_64-apple-darwin --config bundle-resources.json
+          npx --yes @tauri-apps/cli@2.13.0 build --bundles dmg --target x86_64-apple-darwin --config bundle-resources.json
 
       - name: 提交公证并 stapler
         if: steps.creds.outputs.ready == 'true'
@@ -161,14 +193,23 @@ jobs:
         run: |
           set -euo pipefail
           tag="launcher-v$VERSION"
-          mkdir -p release-assets
-          for dmg in src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg; do
+          rm -rf release-assets
+          mkdir -p release-assets/darwin-arm64 release-assets/darwin-x64
+          for dmg in src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg; do
             [ -e "$dmg" ] || continue
+            cp "$dmg" release-assets/darwin-arm64/
+          done
+          for dmg in src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg; do
+            [ -e "$dmg" ] || continue
+            cp "$dmg" release-assets/darwin-x64/
+          done
+          # 和 release 工作流用同一套命名：覆盖的是同名资产，不会在 release 上多出一份带空格的名字。
+          node scripts/ci-normalize-assets.mjs normalize release-assets "$VERSION"
+          for dmg in release-assets/darwin-*/*.dmg; do
             gh release upload "$tag" "$dmg" --clobber
-            cp "$dmg" "release-assets/$(basename "$dmg")"
           done
           gh release download "$tag" --pattern 'launcher-manifest.json' --dir . --clobber
-          for dmg in release-assets/*.dmg; do
+          for dmg in release-assets/darwin-*/*.dmg; do
             node scripts/manifest.mjs mark-notarized launcher-manifest.json "$dmg"
           done
           # sha256 变了，原来那份签名就失效了，用同一把私钥重签再覆盖清单。

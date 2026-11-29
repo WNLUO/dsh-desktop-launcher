@@ -5,19 +5,37 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>设备管理</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
     <main>
       <h1>设备管理</h1>
       <p class="hint">粘贴一次性邀请串添加设备；一台设备一个独立窗口。</p>
 
-      <div class="update-bar">
-        <span id="app-version" class="version">当前版本 …</span>
-        <button id="check-update" type="button">检查更新</button>
-        <button id="install-update" type="button" hidden>下载并安装</button>
-        <span id="update-status" class="hint"></span>
-      </div>
+      <section class="update-panel" aria-label="更新">
+        <div class="update-bar">
+          <span id="app-version" class="version">当前版本 …</span>
+          <button id="check-update" type="button">检查更新</button>
+          <button id="install-update" type="button" hidden>下载并安装</button>
+        </div>
+
+        <ol id="update-stages" class="stages" hidden>
+          <li data-stage="check">检查更新</li>
+          <li data-stage="found">发现新版本</li>
+          <li data-stage="download">正在下载更新包</li>
+          <li data-stage="verify">校验更新包</li>
+          <li data-stage="prepare">准备安装（即将退出并重启）</li>
+        </ol>
+
+        <p id="update-status" class="hint"></p>
+
+        <div id="update-detail" hidden>
+          <p id="update-version" class="update-version"></p>
+          <div id="update-notes" class="update-notes"></div>
+        </div>
+
+        <p id="last-update" class="hint last-update" hidden></p>
+      </section>
 
       <form id="add-form">
         <label for="invitation">邀请串</label>
@@ -29,6 +47,6 @@
       <ul id="devices"></ul>
       <p id="status" class="hint"></p>
     </main>
-    <script src="app.js"></script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>
