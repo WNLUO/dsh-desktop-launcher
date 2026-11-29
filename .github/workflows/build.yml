@@ -151,7 +151,7 @@ jobs:
             cp -R "src-tauri/target/release/bundle/$dir"/. "stage/${{ matrix.platform }}/"
           done
           find "stage/${{ matrix.platform }}" -type f \
-            ! -name '*.dmg' ! -name '*.deb' ! -name '*.msi' ! -name 'DSH.Launcher*.AppImage' -delete
+            ! -name '*.dmg' ! -name '*.deb' ! -name '*.msi' ! -name 'DSH Launcher*.AppImage' -delete
 
       - uses: actions/upload-artifact@v4
         with:
