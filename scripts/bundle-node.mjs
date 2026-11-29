@@ -57,6 +57,21 @@ const TARGETS = {
   },
 }
 
+/**
+ * 返回解压命令与参数。Windows 的 tar 不认 zip，必须用 PowerShell；其余平台用系统 tar。
+ * 参数一律相对工作目录，避开 Windows 上绝对路径里的 C: 被当成远程主机。
+ */
+export function extractCommand(spec) {
+  if (spec.target === 'win32-x64') {
+    return {
+      command: 'powershell',
+      args: ['-NoProfile', '-NonInteractive', '-Command',
+        `Expand-Archive -LiteralPath '${spec.archive}' -DestinationPath 'unpacked' -Force`],
+    }
+  }
+  return { command: 'tar', args: ['-xf', spec.archive, '-C', 'unpacked'] }
+}
+
 /** 按目标取压缩包和落盘规格；未知目标直接报错，避免悄悄打进错误架构。 */
 export function specForTarget(target) {
   const spec = TARGETS[target]
@@ -128,9 +143,9 @@ export async function bundleNode(target, outDir, download = defaultDownload) {
     writeFileSync(archivePath, archive)
     const unpacked = path.join(work, 'unpacked')
     mkdirSync(unpacked)
-    // 用系统 tar：mac/linux 的 tar.gz / tar.xz 与 Windows runner 的 tar.exe（可解 zip）都能处理。
-    // Windows 上绝对路径里的 C: 会被 tar 当成远程主机，所以所有路径都相对工作目录传。
-    execFileSync('tar', ['-xf', spec.archive, '-C', 'unpacked'], { cwd: work })
+    // Windows 的 tar 不认 zip，只有 PowerShell 的 Expand-Archive 能解；其余平台用系统 tar。
+    const extraction = extractCommand(spec)
+    execFileSync(extraction.command, extraction.args, { cwd: work })
     const source = path.join(unpacked, `node-v${NODE_VERSION}-${target}`, spec.binary)
     if (!existsSync(source)) throw new Error(`压缩包里没有 ${spec.binary}`)
 

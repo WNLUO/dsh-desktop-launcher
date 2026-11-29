@@ -10,6 +10,7 @@ import {
   archiveUrl,
   bundleNode,
   expectedSha256,
+  extractCommand,
   parseShasums,
   sha256Of,
   shasumsUrl,
@@ -31,6 +32,18 @@ test('五个目标的压缩包与固定落盘位置', () => {
     assert.equal(spec.unix, target !== 'win32-x64')
   }
   assert.throws(() => specForTarget('freebsd-x64'), /不支持的平台/)
+})
+
+test('Windows 用 PowerShell 解压 zip，其余平台用 tar', () => {
+  const win = extractCommand(specForTarget('win32-x64'))
+  assert.equal(win.command, 'powershell')
+  assert.ok(win.args.join(' ').includes('Expand-Archive'))
+  assert.ok(win.args.join(' ').includes(specForTarget('win32-x64').archive))
+  for (const target of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
+    const cmd = extractCommand(specForTarget(target))
+    assert.equal(cmd.command, 'tar')
+    assert.deepEqual(cmd.args, ['-xf', specForTarget(target).archive, '-C', 'unpacked'])
+  }
 })
 
 test('下载链接与 SHASUMS256 解析', () => {
