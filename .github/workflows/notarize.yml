@@ -87,6 +87,12 @@ jobs:
           echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
 
       # 用 Developer ID 重编 macOS 两个架构的签名 DMG，再提交 Apple 公证。
+      - name: 安装 macOS 两个编译目标
+        if: steps.creds.outputs.ready == 'true'
+        run: |
+          rustup target add aarch64-apple-darwin
+          rustup target add x86_64-apple-darwin
+
       - name: 签名构建 macOS 两个架构
         if: steps.creds.outputs.ready == 'true'
         env:
