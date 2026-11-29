@@ -116,12 +116,18 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      # 用工作流自带令牌，不额外存长期密钥。TODO: 补一份版本清单并与安装包一起
-      # 算 sha256，APP 分发平台必须用同一份包和同一个校验值。
+      # 清单是更新器与公证回写的共同真源：未公证版先写 notarized=false，公证工作流随后
+      # 把同版本资产的 sha256 与标记改掉，版本号不变。APP 分发平台上传时要用同一份包。
+      - name: 生成版本清单
+        run: node scripts/manifest.mjs generate release-assets launcher-manifest.json
+
+      # 用工作流自带令牌，不额外存长期密钥。
       - name: 挂到 release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/**
+          files: |
+            release-assets/**
+            launcher-manifest.json
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

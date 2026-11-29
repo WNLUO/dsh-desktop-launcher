@@ -1,0 +1,134 @@
+# 文件用途：macOS 后台公证。先发未公证版不挡发布，公证好了覆盖同版本资产并更新清单。
+#
+# 触发：build.yml 把未公证包挂到 release 之后。密钥不齐就整段跳过，release 上留未公证版，
+# 用户按「右键 → 打开」照样能用；公证就绪后新下载的人拿到可正常打开的同版本包。
+# 已经装了未公证版的人不用重装：版本号没变，功能一样。
+# 本轮只写工作流文件，不执行、不做原生编译。
+
+name: macOS 后台公证
+
+on:
+  workflow_run:
+    workflows: ['启动器五平台构建']
+    types: [completed]
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 要公证的版本号（version.json 里的值）
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  notarize:
+    name: 签名公证并覆盖同版本资产
+    # tag 推送才走到这里；分支构建不公证。
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'launcher-v'))
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.8.1'
+
+      # 密钥按 secret 注入，缺一样就跳过整段，不能让公证卡住先发。
+      - name: 检查公证密钥是否齐
+        id: creds
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PASS: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ] || [ -z "$CERT_PASS" ] || [ -z "$APPLE_ID" ] || [ -z "$APPLE_TEAM" ] || [ -z "$APPLE_PASS" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "公证密钥不齐，跳过；release 上保留未公证版" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 取版本号
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            v="${{ inputs.version }}"
+          else
+            v="${GITHUB_REF_NAME#launcher-v}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: 导入签名证书到临时钥匙串
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+          KEYCHAIN_PASS: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/notarize.keychain-db"
+          security create-keychain -p "$KEYCHAIN_PASS" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$kc"
+          p12="$RUNNER_TEMP/cert.p12"
+          printf '%s' "$CERT_P12" | base64 --decode > "$p12"
+          security import "$p12" -k "$kc" -P "$CERT_PASS" -T /usr/bin/codesign -A
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc"
+          echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
+
+      # 用 Developer ID 重编 macOS 两个架构的签名 DMG，再提交 Apple 公证。
+      - name: 签名构建 macOS 两个架构
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2 build --bundles dmg --target aarch64-apple-darwin
+          npx --yes @tauri-apps/cli@2 build --bundles dmg --target x86_64-apple-darwin
+
+      - name: 提交公证并 stapler
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PASS: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          profile="notarize-profile"
+          xcrun notarytool store-credentials "$profile" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM" --password "$APPLE_PASS" --keychain "$KEYCHAIN"
+          for dmg in src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg; do
+            [ -e "$dmg" ] || continue
+            xcrun notarytool submit "$dmg" --keychain-profile "$profile" --wait
+            xcrun stapler staple "$dmg"
+          done
+
+      # 公证版覆盖同版本号资产；清单里的 sha256 同步改写，更新器按清单校验就不会装到旧的未公证包。
+      - name: 覆盖 release 资产并回写清单
+        if: steps.creds.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="launcher-v$VERSION"
+          mkdir -p release-assets
+          for dmg in src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg; do
+            [ -e "$dmg" ] || continue
+            gh release upload "$tag" "$dmg" --clobber
+            cp "$dmg" release-assets/$(basename "$dmg")
+          done
+          gh release download "$tag" --pattern 'launcher-manifest.json' --dir . --clobber
+          for dmg in release-assets/*.dmg; do
+            node scripts/manifest.mjs mark-notarized launcher-manifest.json "$dmg"
+          done
+          gh release upload "$tag" launcher-manifest.json --clobber
