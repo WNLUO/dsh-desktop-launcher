@@ -250,17 +250,20 @@ export function createControlServer(dependencies = {}) {
         sessionId,
         expiresAt,
         connect: async () => {
+          const failures = []
           for (const route of candidates.slice(0, 4)) {
             try {
               const connection = await openStream(binding, route, { expiresAt })
               activeRoute = route
               noteCandidateSuccess(activeRoute.url)
               return { stream: connection.stream, host: connection.host }
-            } catch {
+            } catch (error) {
               noteCandidateFailure(route.url)
+              failures.push(`${route.channel ?? 'route'}:${error?.code ?? 'REMOTE_CONNECT'}`)
             }
           }
-          throw new Error('现有线路都连不上')
+          // 过渡页只显示「连接不上」，把每条线路的错误码带出来，用户和排查都能看清。
+          throw Object.assign(new Error('现有线路都连不上'), { code: 'REMOTE_CONNECT', details: failures })
         },
         // 网关按窗口使用情况自动续期时同步期限，后续重连沿用新期限。
         onRenew: (deadline) => { expiresAt = deadline },
