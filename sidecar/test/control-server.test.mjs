@@ -647,7 +647,7 @@ test('update.check 透传清单的 notes 与 appName', async () => {
   }, { updates })
 })
 
-test('update.install 把 preferredExtension 与清单 assetBaseUrl 交给下载，并在结束后清该版本临时目录', async () => {
+test('update.install 把 preferredExtension 与清单 assetBaseUrl 交给下载，成功后保留安装包给主程序', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-launcher-update-'))
   const manifest = { ...fakeManifest('0.2.0'), assetBaseUrl: 'https://cdn.example/release' }
   let captured = null
@@ -671,7 +671,8 @@ test('update.install 把 preferredExtension 与清单 assetBaseUrl 交给下载�
       assert.equal(captured.preferredExtension, 'AppImage')
       assert.equal(captured.assetBaseUrl, 'https://cdn.example/release')
       assert.equal(captured.downloadDir, dir)
-      await assert.rejects(() => stat(dir), { code: 'ENOENT' })
+      // 成功路径必须把下载目录和安装包留给调用方，否则主程序拿到路径时文件已经被删了。
+      assert.equal((await stat(dir)).isDirectory(), true)
     }, { updates })
   } finally {
     await rm(dir, { recursive: true, force: true })

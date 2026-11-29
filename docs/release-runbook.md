@@ -64,5 +64,5 @@ curl -sL https://github.com/WNLUO/dsh-desktop-launcher/releases/latest/download/
 
 - 某一平台腿红：只重跑那条腿；不要重跑整个 build。tag 发布后**禁止**重跑 build —— 它会用未公证包覆盖 release 上已公证的 DMG，并重新生成 `notarized:false` 的清单。要重来就抬版本号。
 - 公证失败：手动触发公证工作流（可传 version），它按 tag 检出、覆盖同名资产、回写清单并重签。
-- 分发平台同步失败：不影响 GitHub 下载与更新检查；先看 summary 里的失败项，修完单独手动触发。
+- 分发平台同步：已改成手动触发。GitHub runner 到平台网络实测全量 `fetch failed`，自动挂会在每次发版时红；需要平台备份时手动 workflow_dispatch，失败不影响 GitHub 下载与更新检查。
 - 缺密钥时按未签名 / 未公证轨先发，不挡下载；具体降级见 ci.md。

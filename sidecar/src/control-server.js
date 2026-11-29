@@ -10,7 +10,7 @@
  * 2026-11-29：新增 status / diag；device.open 先按共享选路策略逐条探测（每种通道都试到），
  * 失败把每条线路的 url/channel/错误码放进 details，错误码保留共享引擎原值；
  * 未过期的网关直接复用（入口重签但不重建网关）；update 透传 notes/appName/preferredExtension，
- * 失败带 stage，成功失败都清该版本临时目录。
+ * 失败带 stage；失败清该版本临时目录，成功把安装包留给主程序安装。
  */
 
 import http from 'node:http'
@@ -646,12 +646,12 @@ export function createControlServer(dependencies = {}) {
             },
           })
         } catch (error) {
-          failUpdate(error, 'update_install_failed')
-        } finally {
-          // 该版本的临时目录成功失败都要清掉，别把安装包留在 /tmp 里越攒越多。
+          // 失败时把半截下载清掉；成功时安装包必须留着 —— 调用方（主程序）还要用它安装，
+          // 这里删掉会让界面报「更新包已失效」。
           if (downloadDir && path.isAbsolute(downloadDir)) {
             await rm(downloadDir, { recursive: true, force: true }).catch(() => {})
           }
+          failUpdate(error, 'update_install_failed')
         }
         if (!result.updated || !installedFile) fail('update_install_failed', '更新包未就绪')
         return { version: result.version, file: installedFile }

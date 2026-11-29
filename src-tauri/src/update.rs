@@ -5,9 +5,11 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
@@ -56,6 +58,24 @@ fn status_dir() -> PathBuf {
 
 fn status_path() -> PathBuf {
     status_dir().join(STATUS_FILE_NAME)
+}
+
+/// 更新链路失败留一行本机日志：只记阶段和可读原因，不记下载地址、清单内容和凭据。
+fn log_update_failure(stage: &str, message: &str) {
+    let dir = status_dir();
+    let _ = fs::create_dir_all(&dir);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or_default();
+    let line = format!("{stamp} {stage} {}\n", message.replace(['\n', '\r'], " "));
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("update.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 fn set_manifest_app_name(name: &str) {
@@ -111,9 +131,13 @@ fn response_has_error(value: &serde_json::Value) -> bool {
 /// 查一次更新。TCP 请求和 JSON 解析都在阻塞线程池里做。
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<UpdateView, String> {
-    tauri::async_runtime::spawn_blocking(move || check_update_blocking(&app))
+    let result = tauri::async_runtime::spawn_blocking(move || check_update_blocking(&app))
         .await
-        .map_err(|error| format!("检查更新任务中断：{error}"))?
+        .map_err(|error| format!("检查更新任务中断：{error}"))?;
+    if let Err(error) = &result {
+        log_update_failure("check", error);
+    }
+    result
 }
 
 fn check_update_blocking(app: &AppHandle) -> Result<UpdateView, String> {
@@ -160,9 +184,13 @@ fn check_update_blocking(app: &AppHandle) -> Result<UpdateView, String> {
 /// 这个命令正常不会返回；它先让启动器退出，再由 helper 拉起新版本。出错时返回可读原因。
 #[tauri::command]
 pub async fn install_update(app: AppHandle, version: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || install_update_blocking(&app, version))
+    let result = tauri::async_runtime::spawn_blocking(move || install_update_blocking(&app, version))
         .await
-        .map_err(|error| format!("安装更新任务中断：{error}"))?
+        .map_err(|error| format!("安装更新任务中断：{error}"))?;
+    if let Err(error) = &result {
+        log_update_failure("install", error);
+    }
+    result
 }
 
 fn install_update_blocking(app: &AppHandle, version: String) -> Result<String, String> {

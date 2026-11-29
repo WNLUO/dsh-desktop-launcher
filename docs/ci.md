@@ -8,12 +8,13 @@
 | `build.yml` 启动器五平台构建 | push（分支 `**`、tag `launcher-v*`）、手动 | 五平台安装包；tag 时统一资产名、核对齐全、生成并签名清单、挂 release |
 | `test.yml` 骨架自检 | push（含 tag）、PR、手动 | 版本坐标、Node 自检、`cargo check --locked`、Windows 腿跑不依赖引擎的测试 |
 | `notarize.yml` macOS 后台公证 | `workflow_run`（build 完成）、手动 | 重编并公证 macOS 两架构，覆盖同名资产、回写 sha256 并重签清单 |
-| `upload-platform.yml` 同步安装包到分发平台 | `workflow_run`（build 完成）、手动 | 把 release 资产推到分发平台；失败会红 |
+| `upload-platform.yml` 同步安装包到分发平台 | 仅手动 | 把 release 资产推到分发平台；GitHub runner 到平台网络不稳，不挂在发版流程上 |
 
 ## 依赖顺序
 
 ```
-五平台 build（并行 matrix） → release（唯一清单写者） → 公证（改 sha256/标记后重签） → 分发平台同步
+五平台 build（并行 matrix） → release（唯一清单写者） → 公证（改 sha256/标记后重签）
+分发平台同步：不自动触发，需要时手动跑 workflow_dispatch
 ```
 
 - 五平台 matrix 本来就是一腿一 runner 并行，`fail-fast: false`；跨工作流没有声明式依赖，靠 `workflow_run` 串联。

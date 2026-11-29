@@ -28,3 +28,6 @@ src-tauri/node-runtime/
 src-tauri/sidecar/
 src-tauri/bundle-resources.json
 release-assets/
+
+# 构建时检出的共享连接引擎
+.engine/

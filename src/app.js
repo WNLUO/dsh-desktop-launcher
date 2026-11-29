@@ -35,6 +35,8 @@ let devices = []
 let busy = false
 let updateInfo = null
 let updateBusy = false
+// 检查更新遇到瞬时网络失败时自动重试一次，避免刚开机网络没就绪就报错。
+let checkRetried = false
 let lastUpdateShown = false
 
 function setStatus(text) {
@@ -231,6 +233,12 @@ async function checkUpdates() {
   } catch (error) {
     updateInfo = null
     setStage('check', 'failed')
+    if (!checkRetried) {
+      checkRetried = true
+      setUpdateStatus(`检查更新失败：${errorMessage(error)}，5 秒后自动重试`)
+      window.setTimeout(() => { void checkUpdates() }, 5000)
+      return
+    }
     setUpdateStatus(`失败阶段：${STAGE_LABELS.check}：${errorMessage(error)}`)
   } finally {
     updateBusy = false

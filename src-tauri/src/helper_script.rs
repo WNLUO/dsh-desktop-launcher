@@ -173,6 +173,8 @@ while [ "$tries" -lt 15 ]; do
   sleep 1
   if new_process_running; then
     rm -rf "$BACKUP"
+    # 暂存目录已经空了，顺手清掉，别在 /Applications 里留一个空目录。
+    rm -rf "$(dirname "$STAGING_APP")"
     write_status installed "$VERSION" '新版本已启动'
     exit 0
   fi

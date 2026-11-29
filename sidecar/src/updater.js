@@ -234,19 +234,37 @@ export async function fetchManifest(manifestUrl, options = {}) {
   const {
     timeoutMs = MANIFEST_TIMEOUT_MS,
     fetch: fetchImpl = globalThis.fetch,
+    attempts = 3,
+    retryDelayMs = 800,
+    sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
   } = options
-  const response = await request(manifestUrl, {
-    fetchImpl,
-    timeoutMs,
-    stage: 'manifest',
-    timeoutMessage: `拉取版本清单超时（${timeoutLabel(timeoutMs)}）`,
-  })
-  if (!response.ok) throw new UpdateError('manifest', `拉取版本清单失败：HTTP ${response.status}`)
-  try {
-    return await response.json()
-  } catch {
-    throw new UpdateError('manifest', '版本清单不是合法 JSON')
+  let lastError = null
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await request(manifestUrl, {
+        fetchImpl,
+        timeoutMs,
+        stage: 'manifest',
+        timeoutMessage: `拉取版本清单超时（${timeoutLabel(timeoutMs)}）`,
+      })
+      // 4xx 是地址或权限问题，重试没有意义；5xx/429 与网络异常才退避重试。
+      if (!response.ok) {
+        const error = new UpdateError('manifest', `拉取版本清单失败：HTTP ${response.status}`)
+        if (response.status < 500 && response.status !== 429) throw error
+        lastError = error
+      } else {
+        try {
+          return await response.json()
+        } catch {
+          throw new UpdateError('manifest', '版本清单不是合法 JSON')
+        }
+      }
+    } catch (error) {
+      lastError = error instanceof UpdateError ? error : new UpdateError('manifest', `拉取版本清单失败：${error.message}`)
+    }
+    if (attempt < attempts) await sleep(retryDelayMs * attempt)
   }
+  throw lastError ?? new UpdateError('manifest', '拉取版本清单失败')
 }
 
 /**

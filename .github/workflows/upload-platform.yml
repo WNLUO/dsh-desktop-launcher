@@ -8,11 +8,9 @@
 
 name: 同步安装包到分发平台
 
+# 只手动触发：GitHub runner 到分发平台的网络不可靠（实测全部 fetch failed），
+# 自动挂在这里只会每次发版都红。GitHub release 才是主入口，平台同步按需手动跑。
 on:
-  workflow_run:
-    workflows: ['启动器五平台构建']
-    types: [completed]
-    branches: ['**']
   workflow_dispatch:
     inputs:
       version:
