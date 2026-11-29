@@ -78,6 +78,35 @@ test('注入下载：校验通过后复制到 outDir/bin/node 并带可执行位
   }
 })
 
+test('临时目录名带冒号也能解压：tar 参数必须是相对路径', async () => {
+  if (process.platform === 'win32') return
+  const base = mkdtempSync(path.join(tmpdir(), 'bundle-node-colon:'))
+  const previous = process.env.TMPDIR
+  process.env.TMPDIR = base
+  try {
+    const target = 'darwin-arm64'
+    const spec = specForTarget(target)
+    const root = path.join(base, `node-v${NODE_VERSION}-${target}`)
+    mkdirSync(path.join(root, 'bin'), { recursive: true })
+    writeFileSync(path.join(root, 'bin', 'node'), '#!/bin/sh\n')
+    const archivePath = path.join(base, spec.archive)
+    execFileSync('tar', ['-czf', spec.archive, '-C', base, path.basename(root)], { cwd: base })
+    const archive = readFileSync(archivePath)
+    const sums = `${sha256Of(archive)}  ${spec.archive}\n`
+    const download = async (url) => {
+      if (url === shasumsUrl()) return Buffer.from(sums)
+      if (url === archiveUrl(spec.archive)) return archive
+      throw new Error(`意外下载 ${url}`)
+    }
+    const dest = await bundleNode(target, path.join(base, 'out'), download)
+    assert.equal(readFileSync(dest, 'utf8'), '#!/bin/sh\n')
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR
+    else process.env.TMPDIR = previous
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
 test('注入下载：sha256 不一致时报错且不落盘', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'bundle-node-test-'))
   try {

@@ -129,7 +129,8 @@ export async function bundleNode(target, outDir, download = defaultDownload) {
     const unpacked = path.join(work, 'unpacked')
     mkdirSync(unpacked)
     // 用系统 tar：mac/linux 的 tar.gz / tar.xz 与 Windows runner 的 tar.exe（可解 zip）都能处理。
-    execFileSync('tar', ['-xf', archivePath, '-C', unpacked])
+    // Windows 上绝对路径里的 C: 会被 tar 当成远程主机，所以所有路径都相对工作目录传。
+    execFileSync('tar', ['-xf', spec.archive, '-C', 'unpacked'], { cwd: work })
     const source = path.join(unpacked, `node-v${NODE_VERSION}-${target}`, spec.binary)
     if (!existsSync(source)) throw new Error(`压缩包里没有 ${spec.binary}`)
 
