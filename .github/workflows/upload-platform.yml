@@ -144,7 +144,6 @@ jobs:
             if (name.includes('amd64') || name.includes('x64')) return 'stable-x64'
             return 'stable'
           }
-
           // 用 Node 内置 fetch / FormData / Blob，不装任何 npm 依赖。
           async function upload(platform, file, filename, channel) {
             const form = new FormData()
@@ -217,6 +216,7 @@ jobs:
           }
 
           note(`平台同步完成：成功 ${uploaded} 个，失败 ${failed} 个`)
-          // 主入口 GitHub release 绝不回删；平台失败只让这一步可见。
-          if (failed) process.exit(1)
+          // GitHub 是主入口，绝不能回删；境外 runner 到平台这条跨境链路本来就不稳，
+          // 上传失败写进 summary 让人看见就行，不把整个工作流标红、也不影响主发布。
+          if (failed) note(`- ${failed} 个上传失败；GitHub release 资产完整，可在本机按同样字段补传`)
           NODE
