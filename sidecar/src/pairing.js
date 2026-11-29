@@ -15,8 +15,11 @@ import { dirname, resolve } from 'node:path'
 const nodeRequire = createRequire(import.meta.url)
 // 开发期回退顺序：环境变量 > 已安装包 > 与启动器平级的插件仓共享包。不写死任何本机绝对路径。
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const ENV_ENGINE = process.env.DSH_REMOTE_ENGINE
+  ? resolve(REPO_ROOT, process.env.DSH_REMOTE_ENGINE) // 相对路径按仓库根解析，绝对路径原样保留
+  : null
 const DEV_ENGINE_CANDIDATES = [
-  process.env.DSH_REMOTE_ENGINE,
+  ENV_ENGINE,
   resolve(REPO_ROOT, '.engine/index.cjs'),
   resolve(REPO_ROOT, '../DSH-mobile/dsh-mobile-plugin/packages/remote-engine/index.cjs'),
   resolve(REPO_ROOT, '../dsh-mobile-plugin/packages/remote-engine/index.cjs'),
