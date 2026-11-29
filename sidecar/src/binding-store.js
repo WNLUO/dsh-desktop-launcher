@@ -20,7 +20,7 @@ export class BindingStore {
   /**
    * 只接受配对加密回包里解出的字段；邀请串本身不含长期凭据，不能从这里写。
    * @param {{instanceId: string, name: string, ticket: string, routes: unknown[],
-   *          directoryUrl?: string, directoryToken?: string, historyKey?: string}} binding
+   *          directory?: {baseUrl: string, token: string, historyKey: string}}} binding
    */
   async upsertFromPairing(binding) {
     void binding

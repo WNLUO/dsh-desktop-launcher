@@ -17,7 +17,7 @@ export function parseInvitation(text) {
  * @param {object} invitation parseInvitation 的结果
  * @param {object} transport 已建立的加密通道
  * @returns {Promise<{instanceId: string, name: string, ticket: string, routes: unknown[],
- *                    directoryUrl: string, directoryToken: string, historyKey: string}>}
+ *                    directory?: {baseUrl: string, token: string, historyKey: string}}>}
  */
 export async function pair(invitation, transport) {
   void invitation
