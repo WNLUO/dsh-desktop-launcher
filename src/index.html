@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 文件用途：设备管理窗占位页面，只提供列表 / 添加 / 打开 / 删除四个入口；样式刻意从简。 -->
+<!-- 文件用途：设备管理窗，提供列表 / 添加 / 打开 / 删除入口和版本 / 更新入口；样式刻意从简。 -->
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
@@ -11,6 +11,13 @@
     <main>
       <h1>设备管理</h1>
       <p class="hint">粘贴一次性邀请串添加设备；一台设备一个独立窗口。</p>
+
+      <div class="update-bar">
+        <span id="app-version" class="version">当前版本 …</span>
+        <button id="check-update" type="button">检查更新</button>
+        <button id="install-update" type="button" hidden>下载并安装</button>
+        <span id="update-status" class="hint"></span>
+      </div>
 
       <form id="add-form">
         <label for="invitation">邀请串</label>

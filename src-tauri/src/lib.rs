@@ -1,5 +1,6 @@
-// 文件用途：Tauri 应用装配与设备管理 IPC。四个命令真实走侧车回环控制口，
+// 文件用途：Tauri 应用装配与设备管理 IPC。四个设备命令真实走侧车回环控制口，
 // 侧车进程由这里拉起并回收；窗口只指向侧车给的一次性回环地址，不传凭据。
+// 更新命令同样走控制口：检查版本、下发下载验签任务，拿到路径后按平台交给系统安装器。
 
 use std::collections::hash_map::RandomState;
 use std::env;
@@ -19,6 +20,8 @@ const SIDECAR_SCRIPT: &str = "sidecar/src/index.js";
 const CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(10);
 // 配对要现场连一条线路，可能几秒；超时不能设得太短。
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// 下载安装包可能走几分钟，不能被普通控制口请求的超时截断。
+const CONTROL_UPDATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// 前端只能看到这三个字段；令牌、历史密钥、总控地址在这里被丢掉。
 #[derive(Serialize)]
@@ -27,6 +30,15 @@ pub struct DeviceView {
     instance_id: String,
     name: String,
     status: String,
+}
+
+/// 更新检查结果只暴露版本号与布尔值；清单内容、下载地址都不进 IPC。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateView {
+    current_version: String,
+    manifest_version: String,
+    available: bool,
 }
 
 struct Sidecar {
@@ -236,10 +248,20 @@ fn control_error(body: &str) -> String {
 }
 
 fn post_control(address: SocketAddr, token: &str, route: &str, body: &str) -> Result<String, String> {
+    post_control_with_timeout(address, token, route, body, CONTROL_REQUEST_TIMEOUT)
+}
+
+fn post_control_with_timeout(
+    address: SocketAddr,
+    token: &str,
+    route: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))
         .map_err(|error| format!("连接侧车控制口失败：{error}"))?;
-    stream.set_read_timeout(Some(CONTROL_REQUEST_TIMEOUT)).ok();
-    stream.set_write_timeout(Some(CONTROL_REQUEST_TIMEOUT)).ok();
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
     let request = format!(
         "POST /{route} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Dsh-Control-Token: {token}\r\nConnection: close\r\n\r\n{body}",
         body.as_bytes().len()
@@ -398,13 +420,163 @@ fn remove_device(app: AppHandle, instance_id: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 前端展示的版本与传给侧车判新的版本同源，打包后不依赖随包 version.json。
+fn current_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// 当前版本，由界面直接展示。
+#[tauri::command]
+fn app_version() -> String {
+    current_version().to_string()
+}
+
+/// 查一次更新；清单内容不出控制口，只把版本与是否有新版给界面。
+#[tauri::command]
+fn check_update(app: AppHandle) -> Result<UpdateView, String> {
+    let (address, token) = ensure_sidecar(&app)?;
+    let payload = serde_json::json!({ "currentVersion": current_version() }).to_string();
+    let response = post_control(address, &token, "update.check", &payload)?;
+    let value = json_body(&response)?;
+    let manifest_version = value
+        .get("manifestVersion")
+        .and_then(|version| version.as_str())
+        .ok_or_else(|| "更新检查响应缺少版本号".to_string())?;
+    let current = value
+        .get("currentVersion")
+        .and_then(|version| version.as_str())
+        .unwrap_or(current_version());
+    Ok(UpdateView {
+        current_version: current.to_string(),
+        manifest_version: manifest_version.to_string(),
+        available: value.get("available").and_then(|flag| flag.as_bool()).unwrap_or(false),
+    })
+}
+
+fn spawn_installer(command: &mut Command) -> Result<(), String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| "启动安装程序失败".into())
+}
+
+/// 路径来自侧车回传且已确认是普通文件；这里只按扩展名交给系统，不自行替换现有版本。
+fn launch_installer(file: &Path) -> Result<(), String> {
+    let extension = file
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    #[cfg(target_os = "macos")]
+    {
+        match extension.as_str() {
+            // updater 已把公证版排在前面，常规路径就是 dmg，交给系统挂载安装。
+            "dmg" => spawn_installer(Command::new("open").arg(file)),
+            "app" => {
+                let name = file
+                    .file_name()
+                    .ok_or_else(|| "更新包文件名无效".to_string())?;
+                let target = Path::new("/Applications").join(name);
+                if target.exists() {
+                    return Err("Applications 里已有同名应用，未覆盖".into());
+                }
+                let status = Command::new("cp")
+                    .arg("-R")
+                    .arg("-n")
+                    .arg(file)
+                    .arg(&target)
+                    .status()
+                    .map_err(|_| "复制应用失败".to_string())?;
+                if !status.success() {
+                    return Err("复制应用失败".into());
+                }
+                spawn_installer(Command::new("open").arg(&target))
+            }
+            _ => Err("暂不支持这种 macOS 更新包".into()),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        match extension.as_str() {
+            // 不带 /quiet，让用户看得到安装界面。
+            "msi" => spawn_installer(Command::new("msiexec").arg("/i").arg(file)),
+            "exe" => spawn_installer(Command::new(file)),
+            _ => Err("暂不支持这种 Windows 更新包".into()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if !matches!(extension.as_str(), "deb" | "appimage") {
+            return Err("暂不支持这种 Linux 更新包".into());
+        }
+        if extension == "appimage" {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(file)
+                .map_err(|_| "更新包不可读".to_string())?
+                .permissions();
+            std::fs::set_permissions(
+                file,
+                std::fs::Permissions::from_mode(permissions.mode() | 0o755),
+            )
+            .map_err(|_| "更新包无法设为可执行".to_string())?;
+        }
+        spawn_installer(Command::new("xdg-open").arg(file))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (file, extension);
+        Err("当前系统不支持自动安装".into())
+    }
+}
+
+/// 让侧车重新拉清单、下载并验签；拿到路径后启动系统安装器，不等待安装完成。
+#[tauri::command]
+fn install_update(app: AppHandle, version: String) -> Result<String, String> {
+    let (address, token) = ensure_sidecar(&app)?;
+    let payload = serde_json::json!({
+        "version": version,
+        "currentVersion": current_version(),
+    })
+    .to_string();
+    let response = post_control_with_timeout(
+        address,
+        &token,
+        "update.install",
+        &payload,
+        CONTROL_UPDATE_TIMEOUT,
+    )?;
+    let value = json_body(&response)?;
+    let file = value
+        .get("file")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| "侧车未回传更新包路径".to_string())?;
+    let path = Path::new(file);
+    let metadata = std::fs::metadata(path)
+        .map_err(|_| "更新包已失效，请重新检查更新".to_string())?;
+    if !metadata.is_file() {
+        return Err("更新包不是普通文件".into());
+    }
+    launch_installer(path)?;
+    Ok("安装程序已打开，按系统提示完成安装".into())
+}
+
 pub fn run() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             list_devices,
             add_device,
             open_device,
-            remove_device
+            remove_device,
+            app_version,
+            check_update,
+            install_update
         ])
         .build(tauri::generate_context!())
         .expect("启动器构建失败");

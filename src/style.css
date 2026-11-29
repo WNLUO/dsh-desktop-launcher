@@ -6,6 +6,18 @@ body {
   margin: 24px;
 }
 
+.update-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.update-bar [hidden] {
+  display: none;
+}
+
 .hint {
   color: #666;
 }

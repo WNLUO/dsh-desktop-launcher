@@ -1,5 +1,6 @@
 /**
- * 文件用途：侧车控制口五条路由的端到端自检；只监听回环，真实握手打到本地假配对宿主。
+ * 文件用途：侧车控制口七条路由的端到端自检；只监听回环，真实握手打到本地假配对宿主。
+ * 更新路由用假清单/假下载/假验签，不联网、不落盘。
  */
 
 import test from 'node:test'
@@ -10,6 +11,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startSidecar } from '../src/index.js'
+import { UPDATE_ROUTES } from '../src/control-server.js'
 import { getRemoteEngine } from '../src/pairing.js'
 import { closeAllGateways } from '../src/local-gateway.js'
 
@@ -122,6 +124,37 @@ async function post(port, route, body, headers = {}) {
   return { status: response.status, body: await response.json() }
 }
 
+const UPDATE_SHA = 'a'.repeat(64)
+
+function fakeManifest(version = '0.2.0') {
+  const assetPath = `linux-x64/app-${version}.deb`
+  return {
+    version,
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    assets: { [assetPath]: { sha256: UPDATE_SHA, size: 8 } },
+    signature: { algorithm: 'Ed25519', value: 'AA==' },
+  }
+}
+
+function fakeUpdateDeps(overrides = {}) {
+  const manifest = overrides.manifest ?? fakeManifest()
+  const calls = { fetch: 0, downloads: [], installed: [], progress: [] }
+  const updates = {
+    target: { platform: 'linux', arch: 'x64' },
+    downloadDirFor: () => '/fake/updates',
+    assetBaseUrl: 'https://example.test/release',
+    fetchManifest: async () => { calls.fetch += 1; return manifest },
+    downloadAsset: async (url, destination) => { calls.downloads.push(url); return destination },
+    hashFile: async () => UPDATE_SHA,
+    statFile: async () => 8,
+    signatureVerifier: async () => true,
+    onInstalled: (file) => calls.installed.push(file),
+    onProgress: (event) => calls.progress.push(event.step),
+    ...overrides.updates,
+  }
+  return { updates, calls, manifest }
+}
+
 async function withSidecar(fn, extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-launcher-control-'))
   const transport = fakeTransport()
@@ -226,4 +259,109 @@ test('侧车返回系统分配的回环端口，且必须用共享连接引擎',
     assert.ok(sidecar.address.port > 0)
     assert.equal(sidecar.engine, 'shared')
   })
+})
+
+test('update.check 用请求带的当前版本判新旧，回传两侧版本', async () => {
+  assert.deepEqual([...UPDATE_ROUTES], ['update.check', 'update.install'])
+  const { updates } = fakeUpdateDeps()
+  await withSidecar(async ({ port }) => {
+    const newer = await post(port, 'update.check', { currentVersion: '0.1.0' })
+    assert.equal(newer.status, 200)
+    assert.deepEqual(newer.body, {
+      currentVersion: '0.1.0', manifestVersion: '0.2.0', available: true,
+    })
+
+    const older = await post(port, 'update.check', { currentVersion: '0.3.0' })
+    assert.equal(older.status, 200)
+    assert.deepEqual(older.body, {
+      currentVersion: '0.3.0', manifestVersion: '0.2.0', available: false,
+    })
+  }, { updates })
+})
+
+test('update.check 清单校验失败给明确错误码，不漏网络细节', async () => {
+  const { updates } = fakeUpdateDeps({
+    updates: { fetchManifest: async () => ({ version: 'not-a-version' }) },
+  })
+  await withSidecar(async ({ port }) => {
+    const checked = await post(port, 'update.check', { currentVersion: '0.1.0' })
+    assert.equal(checked.status, 400)
+    assert.equal(checked.body.error, 'update_invalid_manifest')
+    assert.ok(!JSON.stringify(checked.body).includes('HTTP'))
+  }, { updates })
+})
+
+test('update.install 重新拉清单、验签后只回传已下载文件路径', async () => {
+  const { updates, calls } = fakeUpdateDeps()
+  await withSidecar(async ({ port }) => {
+    const installed = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
+    assert.equal(installed.status, 200)
+    assert.deepEqual(installed.body, { version: '0.2.0', file: '/fake/updates/app-0.2.0.deb' })
+    assert.equal(calls.fetch, 1)
+    assert.deepEqual(calls.downloads, ['https://example.test/release/app-0.2.0.deb'])
+    assert.deepEqual(calls.installed, ['/fake/updates/app-0.2.0.deb'])
+    assert.ok(calls.progress.includes('verify'))
+    assert.ok(calls.progress.includes('install'))
+  }, { updates })
+})
+
+test('下载 URL 用清单条目 basename 的空格转点，适配扁平化的 release 资产名', async () => {
+  const assetPath = 'darwin-arm64/DSH Launcher_0.1.0_aarch64.dmg'
+  const manifest = {
+    version: '0.2.0',
+    assets: { [assetPath]: { sha256: UPDATE_SHA, size: 8, notarized: true } },
+    signature: { algorithm: 'Ed25519', value: 'AA==' },
+  }
+  const { updates, calls } = fakeUpdateDeps({
+    manifest,
+    updates: { target: { platform: 'darwin', arch: 'arm64' } },
+  })
+  await withSidecar(async ({ port }) => {
+    const installed = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
+    assert.equal(installed.status, 200)
+    assert.deepEqual(calls.downloads, [
+      'https://example.test/release/DSH.Launcher_0.1.0_aarch64.dmg',
+    ])
+    assert.equal(installed.body.file, '/fake/updates/DSH Launcher_0.1.0_aarch64.dmg')
+  }, { updates })
+})
+
+test('验签失败不回传路径也不进入安装步骤', async () => {
+  const { updates, calls } = fakeUpdateDeps({
+    updates: { signatureVerifier: async () => false },
+  })
+  await withSidecar(async ({ port }) => {
+    const installed = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
+    assert.equal(installed.status, 400)
+    assert.equal(installed.body.error, 'update_install_failed')
+    assert.deepEqual(calls.installed, [])
+    assert.ok(!calls.progress.includes('install'))
+  }, { updates })
+})
+
+test('同一时刻只允许一个安装，前一个完成后可以继续安装', async () => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  let started
+  const startedSignal = new Promise((resolve) => { started = resolve })
+  const { updates } = fakeUpdateDeps({
+    updates: {
+      downloadAsset: async (url, destination) => {
+        started()
+        await gate
+        return destination
+      },
+    },
+  })
+  await withSidecar(async ({ port }) => {
+    const first = post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
+    await startedSignal
+    const second = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
+    assert.equal(second.status, 400)
+    assert.equal(second.body.error, 'update_busy')
+    release()
+    assert.equal((await first).status, 200)
+    const third = await post(port, 'update.install', { version: '0.2.0', currentVersion: '0.1.0' })
+    assert.equal(third.status, 200)
+  }, { updates })
 })

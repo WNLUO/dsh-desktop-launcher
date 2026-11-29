@@ -4,10 +4,14 @@
  * 只监听 127.0.0.1。所有路由先返回 501，等共享包抽出来后再接；这里不做配对、
  * 不碰凭据、不启动窗口。主程序拿到系统分配的端口后才去连这个口。
  * 2026-11-29：接上五条路由；凭据不出本机，错误按 code/message 返回。
+ * 2026-11-29：再接 update.check / update.install；清单与下载全部可注入，验签不过不回传安装包。
  */
 
 import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { timingSafeEqual } from 'node:crypto'
+import * as updater from './updater.js'
 import { CONTROL_HOST, assertLoopbackHost, controlBindAddress } from './config.js'
 import { BindingStore } from './binding-store.js'
 import { parseInvitation, pair } from './pairing.js'
@@ -16,7 +20,7 @@ import * as transport from './transport.js'
 import * as gateway from './local-gateway.js'
 import * as directory from './directory-subscription.js'
 
-/** 未来控制口的路由名，先列出来对接口，不代表已经实现。 */
+/** 设备管理路由的最小集合。 */
 export const CONTROL_ROUTES = Object.freeze([
   'device.list',
   'device.add',
@@ -25,7 +29,16 @@ export const CONTROL_ROUTES = Object.freeze([
   'route.status',
 ])
 
+/** 更新路由单独成表，和设备管理路由分开，便于各自守住自己的最小集合。 */
+export const UPDATE_ROUTES = Object.freeze([
+  'update.check',
+  'update.install',
+])
+
 const MAX_BODY_BYTES = 1024 * 1024
+const DEFAULT_MANIFEST_URL = 'https://github.com/WNLUO/dsh-desktop-launcher/releases/latest/download/launcher-manifest.json'
+const DEFAULT_ASSET_BASE_URL = 'https://github.com/WNLUO/dsh-desktop-launcher/releases/latest/download'
+const VERSION = /^\d+(?:\.\d+)*$/
 
 class RouteError extends Error {
   constructor(code, message) {
@@ -89,6 +102,41 @@ export function createControlServer(dependencies = {}) {
   const windows = dependencies.gateway ?? gateway
   const control = dependencies.directory ?? directory
   const localToken = dependencies.token ?? process.env.DSH_CONTROL_TOKEN ?? ''
+  const updates = dependencies.updates ?? {}
+  const manifestUrl = updates.manifestUrl ?? process.env.DSH_LAUNCHER_MANIFEST_URL ?? DEFAULT_MANIFEST_URL
+  const assetBaseUrl = updates.assetBaseUrl ?? DEFAULT_ASSET_BASE_URL
+  const readManifest = updates.fetchManifest ?? updater.fetchManifest
+  const saveAsset = updates.downloadAsset ?? updater.downloadAsset
+  const checkForUpdate = updates.checkForUpdate ?? updater.checkForUpdate
+  const performUpdate = updates.performUpdate ?? updater.performUpdate
+  const downloadDirFor = updates.downloadDirFor
+    ?? ((version) => path.join(os.tmpdir(), 'dsh-launcher-update', version))
+  let installing = null
+
+  // 清单校验失败要明确报错，又不能把网络细节漏给前端。
+  const loadReleaseManifest = async (url) => {
+    const raw = await readManifest(url)
+    try {
+      return updater.validateManifest(raw)
+    } catch {
+      fail('update_invalid_manifest', '更新清单校验失败')
+    }
+  }
+
+  // GitHub release 把资产名扁平化了：清单键里的空格在 release 上变成点，也没有平台前缀目录。
+  // 所以下载 URL 只能用条目 basename（或清单自带的 downloadName）拼，不能用 asset.path 整段拼。
+  const downloadReleaseAsset = async (_url, destination, asset) => {
+    const name = asset?.downloadName || path.basename(String(asset?.path ?? '')).replace(/ /g, '.')
+    const url = `${assetBaseUrl.replace(/\/$/, '')}/${encodeURIComponent(name)}`
+    return saveAsset(url, destination, asset)
+  }
+
+  const currentVersionOf = (body) => {
+    const provided = String(body?.currentVersion ?? '').trim()
+    if (!provided) return updater.localVersion()
+    if (!VERSION.test(provided)) fail('invalid_version', '版本号无效')
+    return provided
+  }
 
   const online = new Map()
   const routes = new Map()
@@ -223,6 +271,78 @@ export function createControlServer(dependencies = {}) {
       devices: await Promise.all((await store.list()).map(publicDevice)),
       subscriptions: [...subscriptions.keys()],
     }),
+
+    'update.check': async (body) => {
+      const currentVersion = currentVersionOf(body)
+      let result
+      try {
+        result = await checkForUpdate({
+          manifestUrl,
+          currentVersion,
+          fetchManifest: loadReleaseManifest,
+        })
+      } catch (error) {
+        if (error instanceof RouteError) throw error
+        fail('update_check_failed', '检查更新失败')
+      }
+      return {
+        currentVersion,
+        manifestVersion: result.manifest.version,
+        available: result.available,
+      }
+    },
+
+    'update.install': async (body) => {
+      if (installing) fail('update_busy', '已有安装在进行中')
+      const currentVersion = currentVersionOf(body)
+      const version = String(body.version ?? '').trim()
+      if (!version) fail('invalid_version', '缺少要安装的版本号')
+
+      const task = (async () => {
+        let manifest
+        try {
+          manifest = await loadReleaseManifest(manifestUrl)
+        } catch (error) {
+          if (error instanceof RouteError) throw error
+          fail('update_install_failed', '安装更新失败')
+        }
+        if (manifest.version !== version) fail('version_mismatch', '更新清单版本与请求不符')
+        if (!updater.isNewerVersion(manifest.version, currentVersion)) fail('update_outdated', '没有可安装的新版本')
+
+        let installedFile = null
+        let result
+        try {
+          result = await performUpdate({
+            manifest,
+            currentVersion,
+            target: updates.target ?? { platform: process.platform, arch: process.arch },
+            assetBaseUrl,
+            downloadDir: downloadDirFor(manifest.version),
+            downloadAsset: downloadReleaseAsset,
+            hashFile: updates.hashFile,
+            statFile: updates.statFile,
+            signatureVerifier: updates.signatureVerifier ?? updater.createEd25519Verifier(),
+            onProgress: updates.onProgress ?? (() => {}),
+            install: async ({ file }) => {
+              installedFile = file
+              if (typeof updates.onInstalled === 'function') await updates.onInstalled(file)
+            },
+          })
+        } catch (error) {
+          if (error instanceof RouteError) throw error
+          fail('update_install_failed', '更新包下载或验签失败')
+        }
+        if (!result.updated || !installedFile) fail('update_install_failed', '更新包未就绪')
+        return { version: result.version, file: installedFile }
+      })()
+
+      installing = task
+      try {
+        return await task
+      } finally {
+        installing = null
+      }
+    },
   }
 
   return http.createServer(async (request, response) => {
@@ -233,7 +353,7 @@ export function createControlServer(dependencies = {}) {
       }
       const path = new URL(request.url ?? '/', `http://${CONTROL_HOST}`).pathname
       const route = decodeURIComponent(path.replace(/^\/+/, ''))
-      if (!CONTROL_ROUTES.includes(route)) fail('unknown_route', '未知路由')
+      if (!CONTROL_ROUTES.includes(route) && !UPDATE_ROUTES.includes(route)) fail('unknown_route', '未知路由')
       const body = await readBody(request)
       sendJson(response, 200, await handlers[route](body))
     } catch (error) {

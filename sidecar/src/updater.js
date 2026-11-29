@@ -3,6 +3,7 @@
  * 比本机版本新就回调提示；下载、逐文件 sha256 校验、Ed25519 验签、安装分步走。
  * 校验不过不安装；安装失败由调用方提供的 rollback 退回旧版，绝不先删旧包。
  * 纯函数与可注入的网络/落盘函数分开，测试用假体，不建真实 socket、不碰凭据。
+ * 2026-11-29：导出版本读取与默认网络/落盘函数，供控制口注入更新流程。
  */
 
 import { createHash } from 'node:crypto'
@@ -130,18 +131,18 @@ export function verifyAssetDigests(assets, digests) {
   return problems
 }
 
-function localVersion() {
+export function localVersion() {
   const file = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'version.json')
   return JSON.parse(readFileSync(file, 'utf8')).version
 }
 
-async function fetchManifest(manifestUrl) {
+export async function fetchManifest(manifestUrl) {
   const response = await globalThis.fetch(manifestUrl)
   if (!response.ok) throw new Error(`拉版本清单失败：HTTP ${response.status}`)
   return response.json()
 }
 
-async function downloadAsset(url, destination) {
+export async function downloadAsset(url, destination) {
   const response = await globalThis.fetch(url)
   if (!response.ok) throw new Error(`下载更新包失败：HTTP ${response.status}`)
   await mkdir(path.dirname(destination), { recursive: true })
