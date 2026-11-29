@@ -35,14 +35,16 @@ test('五个目标的压缩包与固定落盘位置', () => {
 })
 
 test('Windows 用 PowerShell 解压 zip，其余平台用 tar', () => {
-  const win = extractCommand(specForTarget('win32-x64'))
+  const win = extractCommand(specForTarget('win32-x64'), 'D:\\work')
   assert.equal(win.command, 'powershell')
   assert.ok(win.args.join(' ').includes('Expand-Archive'))
-  assert.ok(win.args.join(' ').includes(specForTarget('win32-x64').archive))
+  assert.ok(win.args.join(' ').includes(path.join('D:\\work', specForTarget('win32-x64').archive)))
+  assert.equal(win.useCwd, false)
   for (const target of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
-    const cmd = extractCommand(specForTarget(target))
+    const cmd = extractCommand(specForTarget(target), 'D:\\work')
     assert.equal(cmd.command, 'tar')
     assert.deepEqual(cmd.args, ['-xf', specForTarget(target).archive, '-C', 'unpacked'])
+    assert.equal(cmd.useCwd, true)
   }
 })
 
